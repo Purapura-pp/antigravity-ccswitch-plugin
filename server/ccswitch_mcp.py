@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 CC Switch Local Router, Codex Toolchain, DeepSeek-V4.1-Flash Prefix-Cache Gearbox &
-Live Sidebar Monitor MCP Server (v1.3.0).
+Live Native MCP Apps Server (v1.4.0).
 
 Zero-dependency (pure Python stdlib) multithreaded Model Context Protocol (MCP) server
 with bundled MCP App UI (`ui://ccswitch/monitor.html`) for real-time side-pane monitoring
@@ -55,14 +55,37 @@ SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 
 PLUGIN_ROOT = os.path.dirname(SERVER_DIR)
 MONITOR_UI_URI = "ui://ccswitch/monitor.html"
+CARD_UI_URI = "ui://ccswitch/card.html"
 MONITOR_HTML_PATH = os.environ.get(
     "CCSWITCH_MONITOR_HTML",
     os.path.join(PLUGIN_ROOT, "ui", "monitor.html"),
 )
-STATE_FILE_PATH = os.environ.get(
-    "CCSWITCH_STATE_FILE",
-    os.path.join(tempfile.gettempdir(), "antigravity_ccswitch_live_state.json"),
+CARD_HTML_PATH = os.environ.get(
+    "CCSWITCH_CARD_HTML",
+    os.path.join(PLUGIN_ROOT, "ui", "card.html"),
 )
+
+
+def _resolve_state_file_path() -> str:
+    # 1. Explicit env override (skip unexpanded template placeholders like `${PLUGIN_DATA}`)
+    explicit = os.environ.get("CCSWITCH_STATE_FILE", "").strip()
+    if explicit and "${" not in explicit:
+        return explicit
+    # 2. CLI `--data-dir=<dir>` passed from mcp_config.json (`--data-dir=${PLUGIN_DATA}`)
+    for arg in sys.argv[1:]:
+        if arg.startswith("--data-dir="):
+            d_val = arg.split("=", 1)[1].strip()
+            if d_val and "${" not in d_val:
+                return os.path.join(d_val, "ccswitch_live_state.json")
+    # 3. `PLUGIN_DATA` OS environment variable injected by Antigravity runtime
+    pdata = os.environ.get("PLUGIN_DATA", "").strip()
+    if pdata and "${" not in pdata:
+        return os.path.join(pdata, "ccswitch_live_state.json")
+    # 4. Fallback temp path
+    return os.path.join(tempfile.gettempdir(), "antigravity_ccswitch_live_state.json")
+
+
+STATE_FILE_PATH = _resolve_state_file_path()
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -394,7 +417,7 @@ class LiveTaskTracker:
 
         return {
             "ok": True,
-            "server_version": "1.3.0",
+            "server_version": "1.4.0",
             "base_url": base_url,
             "router_reachable": router_reachable,
             "codex_configured_model": _get_codex_configured_model() or "",
@@ -1290,10 +1313,34 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             },
             "com.google.antigravity/ui": {
                 "entrypoints": [
-                    {"type": "aux_pane", "title": "CC Switch 监控台"},
+                    {"type": "aux_pane", "title": "CC Switch 监控台", "hideFloatingComposer": True},
                     {"type": "global", "title": "CC Switch 监控台"},
                 ]
             },
+        },
+    },
+    {
+        "name": "ccswitch_status_card",
+        "title": "CC Switch 状态摘要卡",
+        "description": (
+            "Render a compact inline MCP App status card directly inside the conversation showing "
+            "CC Switch router connectivity, DeepSeek UTC 50% off-peak window, KV prefix cache hit "
+            "ratio bar, active frozen corpus pools, and a one-click button to open the full side-pane monitor."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "base_url": {
+                    "type": "string",
+                    "description": "Optional override for CC Switch base URL.",
+                },
+            },
+        },
+        "_meta": {
+            "ui": {
+                "resourceUri": CARD_UI_URI,
+                "visibility": ["model", "app"],
+            }
         },
     },
     {
@@ -1705,14 +1752,25 @@ RESOURCES_LIST: List[Dict[str, Any]] = [
     {
         "uri": MONITOR_UI_URI,
         "name": "CC Switch 监控台",
-        "description": "实时查看 CC Switch 与 Codex 子代理正在调用的模型、步骤进度、文件翻阅轨迹与渠道健康状态。",
+        "description": "实时查看 CC Switch 与 Codex 子代理正在调用的模型、G0-G3 档位、KV 缓存命中率、步骤进度与渠道健康状态。",
         "mimeType": "text/html;profile=mcp-app",
         "_meta": {
             "ui": {
                 "prefersBorder": False,
             }
         },
-    }
+    },
+    {
+        "uri": CARD_UI_URI,
+        "name": "CC Switch 状态摘要卡",
+        "description": "对话流内联紧凑状态卡（展示路由连通性、闲时五折计费窗口、KV 缓存命中率进度条与侧栏监控台快捷入口）。",
+        "mimeType": "text/html;profile=mcp-app",
+        "_meta": {
+            "ui": {
+                "prefersBorder": False,
+            }
+        },
+    },
 ]
 
 
@@ -1721,6 +1779,13 @@ def _load_monitor_html() -> str:
         with open(MONITOR_HTML_PATH, "r", encoding="utf-8") as f:
             return f.read()
     return "<!doctype html><html><body><p>Monitor UI file missing.</p></body></html>"
+
+
+def _load_card_html() -> str:
+    if os.path.isfile(CARD_HTML_PATH):
+        with open(CARD_HTML_PATH, "r", encoding="utf-8") as f:
+            return f.read()
+    return "<!doctype html><html><body><p>Inline Card UI file missing.</p></body></html>"
 
 
 def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1733,6 +1798,26 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         summary = (
             f"CC Switch 监控台已就绪（路由: {'在线' if snap['router_reachable'] else '未连接'} | "
             f"运行中任务: {snap['counts']['running']} | 已完成: {snap['counts']['done']}）。"
+        )
+        return {
+            "content": [{"type": "text", "text": summary}],
+            "structuredContent": snap,
+            "isError": False,
+        }
+
+    if name == "ccswitch_status_card":
+        snap = TRACKER.snapshot(base_url)
+        kvs = snap.get("kv_cache_summary") or {}
+        bw = snap.get("billing_window") or {}
+        ratio_txt = (
+            f"{float(kvs['overall_cache_hit_ratio']) * 100:.1f}%"
+            if kvs.get("overall_cache_hit_ratio") is not None
+            else "待采样"
+        )
+        summary = (
+            f"CC Switch 状态卡：路由{'在线' if snap['router_reachable'] else '未连接'} | "
+            f"计费: {'闲时5折' if bw.get('is_offpeak') else '高峰原价'} | "
+            f"KV缓存命中率: {ratio_txt} | 冻结池: {len(snap.get('corpus_pools') or [])} 个。"
         )
         return {
             "content": [{"type": "text", "text": summary}],
@@ -2327,8 +2412,13 @@ def main() -> None:
                             "capabilities": {
                                 "tools": {"listChanged": False},
                                 "resources": {"listChanged": False},
+                                "extensions": {
+                                    "io.modelcontextprotocol/ui": {
+                                        "mimeTypes": ["text/html;profile=mcp-app"]
+                                    }
+                                },
                             },
-                            "serverInfo": {"name": "ccswitch", "version": "1.3.0"},
+                            "serverInfo": {"name": "ccswitch", "version": "1.4.0"},
                         },
                     },
                     framing,
@@ -2351,6 +2441,24 @@ def main() -> None:
                                 "contents": [
                                     {
                                         "uri": MONITOR_UI_URI,
+                                        "mimeType": "text/html;profile=mcp-app",
+                                        "text": html_text,
+                                    }
+                                ]
+                            },
+                        },
+                        framing,
+                    )
+                elif uri == CARD_UI_URI:
+                    html_text = _load_card_html()
+                    send_reply(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "contents": [
+                                    {
+                                        "uri": CARD_UI_URI,
                                         "mimeType": "text/html;profile=mcp-app",
                                         "text": html_text,
                                     }

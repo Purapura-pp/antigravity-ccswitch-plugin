@@ -1,0 +1,11 @@
+{
+  "ccswitch-hashtag-status": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python hooks/ccswitch_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

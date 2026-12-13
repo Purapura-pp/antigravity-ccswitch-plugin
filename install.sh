@@ -11,7 +11,7 @@ if [[ -z "${PYTHON_BIN}" ]]; then
 fi
 
 mkdir -p "${TARGET_DIR}"
-for item in plugin.json README.md LICENSE assets server ui skills; do
+for item in plugin.json README.md LICENSE assets server ui skills rules agents hooks; do
   if [[ -e "${SRC_DIR}/${item}" ]]; then
     cp -R "${SRC_DIR}/${item}" "${TARGET_DIR}/"
   fi
@@ -23,7 +23,8 @@ cat > "${TARGET_DIR}/mcp_config.json" <<EOF
     "ccswitch": {
       "command": "${PYTHON_BIN}",
       "args": [
-        "${TARGET_DIR}/server/ccswitch_mcp.py"
+        "${TARGET_DIR}/server/ccswitch_mcp.py",
+        "--data-dir=\${PLUGIN_DATA}"
       ],
       "env": {
         "PYTHONUTF8": "1",
@@ -37,5 +38,19 @@ cat > "${TARGET_DIR}/mcp_config.json" <<EOF
 }
 EOF
 
-echo "Installed CC Switch Router plugin to: ${TARGET_DIR}"
+cat > "${TARGET_DIR}/hooks.json" <<EOF
+{
+  "ccswitch-hashtag-status": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"${PYTHON_BIN}\" hooks/ccswitch_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}
+EOF
+
+echo "Installed CC Switch Router 5-piece plugin bundle (v1.4.0) to: ${TARGET_DIR}"
 echo "Using Python interpreter: ${PYTHON_BIN}"

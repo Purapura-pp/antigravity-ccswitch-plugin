@@ -547,6 +547,9 @@ details.result-details summary {
     lastKvSig: "",
     lastPoolsSig: "",
     lastProbeSig: "",
+    canUpdateContext: false,
+    canMessage: false,
+    attachedTaskId: "",
   };
 
   const cardRegistry = new Map();
@@ -744,6 +747,58 @@ details.result-details summary {
     }).catch(function() {});
   }
 
+  function attachTaskToModelContext(task) {
+    if (!state.canUpdateContext || !task) return;
+    const modelName = task.actual_model || task.requested_model || "auto";
+    const gearStr = task.gear ? (" · " + task.gear) : "";
+    const kvt = task.kv_telemetry || {};
+    const kvLine = kvt.cache_reported
+      ? ("KV Cache Hit Ratio: " + (Number(kvt.cache_hit_ratio || 0) * 100).toFixed(1) + "% (" + (kvt.prompt_cache_hit_tokens || 0) + " hit / " + (kvt.prompt_cache_miss_tokens || 0) + " miss)")
+      : "KV Cache: unreported";
+    const bodyLines = [
+      "[CC Switch Task Telemetry Context]",
+      "Task ID: " + task.task_id,
+      "Model: " + modelName + (task.gear ? (" | Gear: " + task.gear + (task.escalated_from ? (" (escalated from " + task.escalated_from + ")") : "")) : ""),
+      "Status: " + task.status + " (" + Number(task.elapsed_seconds || 0).toFixed(1) + "s)",
+      kvLine,
+      "Objective: " + (task.title || ""),
+    ];
+    if (task.error || task.result_preview) {
+      bodyLines.push("Output / Error Preview:\n" + (task.error || task.result_preview));
+    }
+    sendRequest("ui/update-model-context", {
+      content: [
+        {
+          type: "text",
+          text: bodyLines.join("\n"),
+          _meta: {
+            "com.google.antigravity/ui": {
+              label: "CC Switch: " + modelName + gearStr,
+            },
+          },
+        },
+      ],
+    }).then(function() {
+      state.attachedTaskId = task.task_id;
+      render();
+    }).catch(function() {});
+  }
+
+  function askMainAgentToReviewTask(task) {
+    if (!state.canMessage || !task) return;
+    const modelName = task.actual_model || task.requested_model || "auto";
+    const summary = (task.error || task.result_preview || "").slice(0, 500);
+    sendRequest("ui/message", {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: "请复盘 CC Switch 任务 " + task.task_id + "（模型: " + modelName + (task.gear ? (", 档位: " + task.gear) : "") + "，状态: " + task.status + "）：\n" + summary,
+        },
+      ],
+    }).catch(function() {});
+  }
+
   function stepSignature(step) {
     return (
       String(step.ts || "") + "|" +
@@ -873,6 +928,21 @@ details.result-details summary {
     usageSpan.style.display = "none";
     rightFoot.appendChild(usageSpan);
 
+    const ctxBtn = document.createElement("button");
+    ctxBtn.type = "button";
+    ctxBtn.className = "open-file-link";
+    ctxBtn.title = "通过原生 ui/update-model-context 将该任务摘要与遥测作为 Context Pill 附加到聊天输入框";
+    ctxBtn.style.display = "none";
+    rightFoot.appendChild(ctxBtn);
+
+    const msgBtn = document.createElement("button");
+    msgBtn.type = "button";
+    msgBtn.className = "open-file-link";
+    msgBtn.textContent = "主控复盘";
+    msgBtn.title = "通过原生 ui/message 发送给主控模型进行诊断复盘";
+    msgBtn.style.display = "none";
+    rightFoot.appendChild(msgBtn);
+
     foot.appendChild(rightFoot);
     card.appendChild(foot);
 
@@ -916,6 +986,9 @@ details.result-details summary {
       kvTag: kvTag,
       stripTag: stripTag,
       usageSpan: usageSpan,
+      ctxBtn: ctxBtn,
+      msgBtn: msgBtn,
+      latestTask: null,
       detailsEl: detailsEl,
       summaryEl: summaryEl,
       previewPre: previewPre,
@@ -951,6 +1024,14 @@ details.result-details summary {
         state.openDetailsIds.delete(taskId);
       }
       reportSize();
+    });
+
+    ctxBtn.addEventListener("click", function() {
+      if (refs.latestTask) attachTaskToModelContext(refs.latestTask);
+    });
+
+    msgBtn.addEventListener("click", function() {
+      if (refs.latestTask) askMainAgentToReviewTask(refs.latestTask);
     });
 
     return refs;
@@ -1143,6 +1224,20 @@ details.result-details summary {
       setDisplay(refs.usageSpan, "inline");
     } else {
       setDisplay(refs.usageSpan, "none");
+    }
+
+    refs.latestTask = task;
+    if (!isRunning && state.canUpdateContext) {
+      setText(refs.ctxBtn, state.attachedTaskId === task.task_id ? "已附加 Pill" : "附加至提问");
+      setDisplay(refs.ctxBtn, "inline-block");
+    } else {
+      setDisplay(refs.ctxBtn, "none");
+    }
+
+    if ((isErr || task.escalated_from) && state.canMessage) {
+      setDisplay(refs.msgBtn, "inline-block");
+    } else {
+      setDisplay(refs.msgBtn, "none");
     }
 
     const previewText = task.error || task.result_preview || "";
@@ -1540,9 +1635,13 @@ details.result-details summary {
 
   sendRequest("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "ccswitch-monitor", version: "1.3.0" },
+    appInfo: { name: "ccswitch-monitor", version: "1.4.0" },
     appCapabilities: {},
   }).then(function(res) {
+    if (res && res.hostCapabilities && typeof res.hostCapabilities === "object") {
+      state.canUpdateContext = Boolean(res.hostCapabilities.updateModelContext);
+      state.canMessage = Boolean(res.hostCapabilities.message);
+    }
     if (res && res.hostContext) applyHostContext(res.hostContext);
     sendNotification("ui/notifications/initialized", {});
     callMonitorState("status");

@@ -3,7 +3,8 @@
     "ccswitch": {
       "command": "python",
       "args": [
-        "${PLUGIN_ROOT}/server/ccswitch_mcp.py"
+        "${PLUGIN_ROOT}/server/ccswitch_mcp.py",
+        "--data-dir=${PLUGIN_DATA}"
       ],
       "env": {
         "PYTHONUTF8": "1",
