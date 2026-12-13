@@ -1,8 +1,8 @@
 {
   "name": "ccswitch",
   "displayName": "CC Switch Router",
-  "version": "1.2.0",
-  "description": "Connects Antigravity to your local CC Switch routing proxy (127.0.0.1:15721) and Codex CLI toolchain, featuring a live side-pane MCP App ('CC Switch 监控台') for real-time model & subagent progress tracking.",
+  "version": "1.3.0",
+  "description": "Connects Antigravity to your local CC Switch routing proxy (127.0.0.1:15721) and Codex CLI toolchain, featuring a DeepSeek-V4.1-Flash G0-G3 prefix-cache gearbox, Master-Worker sub-agent dispatcher, and live side-pane MCP App ('CC Switch 监控台') with KV cache health telemetry.",
   "author": {
     "name": "Purapura-pp",
     "url": "https://github.com/Purapura-pp"
@@ -14,8 +14,8 @@
   },
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "在侧边栏打开 CC Switch 监控台并测活可用渠道",
-    "让 CC Switch 模型自主翻阅当前项目代码做架构与安全审查",
+    "在侧边栏打开 CC Switch 监控台并查看 KV 缓存命中率与闲时计费状态",
+    "为当前工程构建 Layer-2 冻结语料快照并并发派发 deepseek-flash 子代理审计工单",
     "把任务交给本机 Codex 工具链（自动审查模式）执行"
   ]
 }

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-CC Switch Local Router, Codex Toolchain & Live Sidebar Monitor MCP Server (v1.2.0).
+CC Switch Local Router, Codex Toolchain, DeepSeek-V4.1-Flash Prefix-Cache Gearbox &
+Live Sidebar Monitor MCP Server (v1.3.0).
 
 Zero-dependency (pure Python stdlib) multithreaded Model Context Protocol (MCP) server
 with bundled MCP App UI (`ui://ccswitch/monitor.html`) for real-time side-pane monitoring
-of active models, autonomous codebase exploration steps, and Codex CLI executions.
+of active models, G0-G3 reasoning gears, KV cache hit health, frozen corpus snapshots,
+autonomous Master-Worker sub-agents, and Codex CLI executions.
 """
 
 import concurrent.futures
@@ -27,11 +29,30 @@ import urllib.request
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+if SERVER_DIR not in sys.path:
+    sys.path.insert(0, SERVER_DIR)
+
+from deepseek_scheduler import (  # noqa: E402
+    ALL_FROZEN_TOOL_NAMES,
+    CorpusSnapshotManager,
+    FROZEN_TOOLS_HASH,
+    FROZEN_WORKER_TOOLS,
+    GearDecision,
+    PREWARM_DEFAULT_MIN_TOKENS,
+    TaskProfile,
+    apply_gear_to_payload,
+    extract_kv_telemetry,
+    inspect_billing_window,
+    post_chat_with_wire_fallback,
+    route_reasoning_gear,
+    run_master_worker_ticket,
+)
+
 DEFAULT_BASE_URL = os.environ.get("CCSWITCH_BASE_URL", "http://127.0.0.1:15721/v1").rstrip("/")
 DEFAULT_API_KEY = os.environ.get("CCSWITCH_API_KEY", "PROXY_MANAGED")
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 
-SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_ROOT = os.path.dirname(SERVER_DIR)
 MONITOR_UI_URI = "ui://ccswitch/monitor.html"
 MONITOR_HTML_PATH = os.environ.get(
@@ -188,6 +209,10 @@ class LiveTaskTracker:
             "fallback_from": "",
             "workspace_dir": workspace_dir or "",
             "permission_mode": permission_mode or "",
+            "gear": "",
+            "escalated_from": "",
+            "pool_tag": "",
+            "corpus_snapshot_id": "",
             "status": "running",
             "current_action": "已启动，正在连接 CC Switch 本地路由...",
             "started_at": now,
@@ -195,6 +220,7 @@ class LiveTaskTracker:
             "elapsed_seconds": 0.0,
             "steps": [],
             "usage": None,
+            "kv_telemetry": None,
             "result_preview": "",
             "error": "",
         }
@@ -337,12 +363,54 @@ class LiveTaskTracker:
         done_count = sum(1 for t in tasks_list if t.get("status") == "done")
         error_count = sum(1 for t in tasks_list if t.get("status") in ("error", "interrupted"))
 
+        tot_hit = 0
+        tot_miss = 0
+        tot_reasoning = 0
+        tot_out = 0
+        tot_cost = 0.0
+        reported_cnt = 0
+        any_jitter = False
+        any_stripped = False
+        for t in tasks_list:
+            kvt = t.get("kv_telemetry")
+            if isinstance(kvt, dict):
+                if kvt.get("cache_reported"):
+                    reported_cnt += 1
+                    tot_hit += int(kvt.get("prompt_cache_hit_tokens") or 0)
+                    tot_miss += int(kvt.get("prompt_cache_miss_tokens") or 0)
+                tot_reasoning += int(kvt.get("reasoning_tokens") or 0)
+                tot_out += int(kvt.get("total_output_tokens") or 0)
+                tot_cost += float(kvt.get("estimated_cost_usd") or 0.0)
+                if kvt.get("relay_pool_jitter_warning"):
+                    any_jitter = True
+                if kvt.get("gateway_stripped_reasoning"):
+                    any_stripped = True
+
+        corpus_pools = CORPUS_MGR.list_public() if "CORPUS_MGR" in globals() else []
+        if any(p.get("relay_pool_jitter_warning") for p in corpus_pools):
+            any_jitter = True
+        kv_denom = tot_hit + tot_miss
+        overall_ratio = round(tot_hit / kv_denom, 4) if kv_denom > 0 else None
+
         return {
             "ok": True,
-            "server_version": "1.2.0",
+            "server_version": "1.3.0",
             "base_url": base_url,
             "router_reachable": router_reachable,
             "codex_configured_model": _get_codex_configured_model() or "",
+            "billing_window": inspect_billing_window(),
+            "kv_cache_summary": {
+                "reported_tasks": reported_cnt,
+                "prompt_cache_hit_tokens": tot_hit,
+                "prompt_cache_miss_tokens": tot_miss,
+                "overall_cache_hit_ratio": overall_ratio,
+                "total_reasoning_tokens": tot_reasoning,
+                "total_output_tokens": tot_out,
+                "estimated_cost_usd": round(tot_cost, 6),
+                "relay_pool_jitter_warning": any_jitter,
+                "gateway_stripped_reasoning": any_stripped,
+            },
+            "corpus_pools": corpus_pools,
             "counts": {
                 "total": len(tasks_list),
                 "running": running_count,
@@ -512,7 +580,7 @@ def _pick_first_online_model(base_url: str, exclude: Optional[str] = None) -> Op
         catalog = [m["id"] for m in _fetch_models(base_url) if not m["id"].startswith("gpt-image-")]
     except Exception:
         catalog = []
-    preferred = ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-flash", "gpt-5.5", "gpt-5.4"]
+    preferred = ["deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash", "gpt-5.5", "gpt-5.4"]
     ordered = [m for m in preferred if m in catalog and m != exclude] + [
         m for m in catalog if m not in preferred and m != exclude
     ]
@@ -542,25 +610,63 @@ def _call_model(
     prompt: str,
     system_prompt: Optional[str] = None,
     temperature: Optional[float] = None,
-    max_tokens: int = 4096,
+    max_tokens: Optional[int] = None,
     endpoint: str = "auto",
     timeout: float = 180.0,
+    gear: Optional[str] = None,
+    wire_dialect: str = "openai_compat",
+    corpus_snapshot_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    messages: List[Dict[str, str]] = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    messages.append({"role": "user", "content": prompt})
+    snap_rec = CORPUS_MGR.get_internal(corpus_snapshot_id) if corpus_snapshot_id else None
+    prefix_toks = int(snap_rec["estimated_prefix_tokens"]) if snap_rec else (len(system_prompt or "") // 4)
+    decision: Optional[GearDecision] = None
+    if gear or snap_rec or ("deepseek" in (model or "").lower()):
+        decision = route_reasoning_gear(
+            TaskProfile(
+                prefix_tokens=prefix_toks,
+                requires_reasoning=(str(gear or "").upper() != "G0"),
+                complexity="standard",
+                expected_react_steps=1,
+            ),
+            explicit_gear=gear if (gear and gear.lower() != "auto") else None,
+        )
+
+    effective_max_tokens = int(max_tokens or (decision.recommended_max_tokens if decision else 8192))
+
+    if snap_rec:
+        messages = CORPUS_MGR.build_layered_messages(
+            snap_rec,
+            layer3_ticket_text=(f"{system_prompt}\n\n{prompt}" if system_prompt else prompt),
+            include_dirty_overrides=True,
+        )
+    else:
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+
+    wire_adaptations: List[str] = []
 
     def _try_chat() -> Tuple[int, Any]:
         body: Dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "max_tokens": max_tokens,
+            "max_tokens": effective_max_tokens,
             "stream": False,
         }
+        if decision:
+            body = apply_gear_to_payload(
+                body,
+                decision=decision,
+                model_id=model,
+                wire_dialect=wire_dialect,
+                explicit_max_tokens=max_tokens,
+            )
         if temperature is not None:
             body["temperature"] = temperature
-        return _http_json("POST", f"{base_url}/chat/completions", payload=body, timeout=timeout)
+        st, dt, adapts = post_chat_with_wire_fallback(_http_json, base_url, body, timeout=timeout)
+        wire_adaptations.extend(adapts)
+        return st, dt
 
     def _try_responses() -> Tuple[int, Any]:
         input_items = []
@@ -570,7 +676,7 @@ def _call_model(
         body: Dict[str, Any] = {
             "model": model,
             "input": input_items,
-            "max_output_tokens": max_tokens,
+            "max_output_tokens": min(effective_max_tokens, 32768),
             "stream": False,
         }
         if temperature is not None:
@@ -584,7 +690,7 @@ def _call_model(
     else:
         status, data = _try_chat()
         used_ep = "/chat/completions"
-        if endpoint == "auto" and status in (400, 404, 405, 501):
+        if endpoint == "auto" and status in (400, 404, 405, 501) and not snap_rec:
             status2, data2 = _try_responses()
             if 200 <= status2 < 300:
                 status, data, used_ep = status2, data2, "/responses"
@@ -595,6 +701,8 @@ def _call_model(
         return {
             "ok": False,
             "requested_model": model,
+            "gear": decision.gear if decision else "",
+            "pool_tag": decision.pool_tag if decision else "",
             "endpoint": used_ep,
             "status": status,
             "elapsed_seconds": elapsed_s,
@@ -612,15 +720,36 @@ def _call_model(
     elif isinstance(data, dict):
         text = _extract_responses_text(data)
 
+    usage_obj = data.get("usage") if isinstance(data, dict) else None
+    c_det = (usage_obj or {}).get("completion_tokens_details") or {}
+    r_toks = int(c_det.get("reasoning_tokens") or (usage_obj or {}).get("reasoning_tokens") or 0)
+    stripped_reasoning = bool(r_toks > 0 and not reasoning_text)
+    kv_tel = extract_kv_telemetry(
+        usage_obj,
+        gateway_stripped_reasoning=stripped_reasoning,
+        expected_shared_cache=bool(snap_rec),
+    )
+    if snap_rec and corpus_snapshot_id:
+        jitter = CORPUS_MGR.record_pool_hit_telemetry(
+            corpus_snapshot_id, decision.gear if decision else "G2", kv_tel
+        )
+        kv_tel["relay_pool_jitter_warning"] = jitter
+    if wire_adaptations:
+        kv_tel["wire_adaptations"] = wire_adaptations
+
     return {
         "ok": True,
         "requested_model": model,
         "actual_model": data.get("model", model) if isinstance(data, dict) else model,
+        "gear": decision.gear if decision else "",
+        "pool_tag": decision.pool_tag if decision else "",
+        "corpus_snapshot_id": corpus_snapshot_id or None,
         "endpoint": used_ep,
         "elapsed_seconds": elapsed_s,
         "content": text,
         "reasoning_content": reasoning_text,
-        "usage": data.get("usage") if isinstance(data, dict) else None,
+        "usage": usage_obj,
+        "kv_telemetry": kv_tel,
     }
 
 
@@ -723,6 +852,9 @@ def _is_sensitive_filename(filename: str) -> bool:
         if fnmatch.fnmatch(low, pat):
             return True
     return False
+
+
+CORPUS_MGR = CorpusSnapshotManager(IGNORED_DIRS, _is_sensitive_filename)
 
 
 def _safe_resolve_in_workspace(workspace_root: str, rel_path: str) -> str:
@@ -842,213 +974,64 @@ def _run_explore_loop(
     prompt: str,
     explicit_model: Optional[str] = None,
     max_steps: int = 8,
-    max_tokens: int = 4096,
+    max_tokens: Optional[int] = None,
+    gear: Optional[str] = None,
+    corpus_snapshot_id: Optional[str] = None,
+    wire_dialect: str = "openai_compat",
 ) -> Dict[str, Any]:
-    initial_model = explicit_model or _get_codex_configured_model() or "auto"
-    task_id = TRACKER.start_task(
-        kind="explore",
-        title=prompt,
-        requested_model=str(initial_model),
+    """
+    Upgraded in v1.3.0 to run atop the Master-Worker Prefix-Cache & G0-G3 Gearbox engine
+    while maintaining full backward-compatible output fields (`content`, `steps_used`, `usage`).
+    """
+    envelope = run_master_worker_ticket(
+        base_url=base_url,
         workspace_dir=workspace_dir,
-        permission_mode="read-only",
+        objective=prompt,
+        http_json_fn=_http_json,
+        pick_online_model_fn=_pick_first_online_model,
+        base_exec_explorer_fn=_exec_explorer_tool,
+        corpus_mgr=CORPUS_MGR,
+        tracker=TRACKER,
+        explicit_model=explicit_model,
+        default_model=_get_codex_configured_model(),
+        corpus_snapshot_id=corpus_snapshot_id,
+        explicit_gear=gear if (gear and gear.lower() != "auto") else None,
+        complexity="standard",
+        requires_reasoning=(str(gear or "").upper() != "G0"),
+        wire_dialect=wire_dialect,
+        tool_allowlist=["list_directory", "search_code", "read_file", "git_diff_status"],
+        max_react_steps=max_steps,
+        max_output_tokens=max_tokens,
+        group_label="自主翻阅代理",
     )
-
-    if not os.path.isdir(workspace_dir):
-        err = f"workspace_dir does not exist or is not a directory: {workspace_dir}"
-        TRACKER.finish_task(task_id, ok=False, error=err)
-        return {"ok": False, "task_id": task_id, "error": err}
-
-    model = explicit_model or _get_codex_configured_model()
-    if not model:
-        TRACKER.update_task(task_id, current_action="正在自动探测可用模型通道...")
-        online = _pick_first_online_model(base_url)
-        if not online:
-            err = "No online model channels found on CC Switch."
-            TRACKER.finish_task(task_id, ok=False, error=err)
-            return {"ok": False, "task_id": task_id, "error": err}
-        model = online
-        TRACKER.update_task(task_id, requested_model=model)
-
-    sys_msg = (
-        "You are an autonomous read-only code analysis & review agent. "
-        "Use `list_directory`, `search_code`, and `read_file` to inspect the project inside the workspace "
-        "before formulating your conclusion. Cite concrete file paths and line numbers."
-    )
-    messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": sys_msg},
-        {"role": "user", "content": prompt},
-    ]
-    tool_trace: List[Dict[str, Any]] = []
-    fallback_from: Optional[str] = None
-    total_usage: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    max_steps = max(1, min(15, max_steps))
-    t0 = time.time()
-
-    def _explore_inner() -> Dict[str, Any]:
-        nonlocal model, fallback_from
-        for step in range(1, max_steps + 1):
-            TRACKER.update_task(
-                task_id,
-                current_action=f"第 {step}/{max_steps} 轮：{model} 正在推理规划...",
-            )
-            payload: Dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "tools": EXPLORER_TOOLS,
-                "tool_choice": "auto",
-                "max_tokens": max_tokens,
-                "stream": False,
-            }
-            status, data = _http_json("POST", f"{base_url}/chat/completions", payload=payload, timeout=180.0)
-
-            if not (200 <= status < 300) and step == 1 and not explicit_model and status in (502, 503, 504):
-                TRACKER.add_step(task_id, f"默认通道 {model} 返回 HTTP {status}，正在自动切换在线通道...")
-                alt = _pick_first_online_model(base_url, exclude=model)
-                if alt:
-                    fallback_from = model
-                    model = alt
-                    TRACKER.update_task(
-                        task_id,
-                        requested_model=model,
-                        fallback_from=fallback_from,
-                        current_action=f"已回退至 {model}，正在发起第 1 轮推理...",
-                    )
-                    payload["model"] = model
-                    status, data = _http_json("POST", f"{base_url}/chat/completions", payload=payload, timeout=180.0)
-
-            if not (200 <= status < 300):
-                err_str = json.dumps(data, ensure_ascii=False) if isinstance(data, dict) else str(data)
-                TRACKER.finish_task(task_id, ok=False, error=err_str, fallback_from=fallback_from or "")
-                return {
-                    "ok": False,
-                    "task_id": task_id,
-                    "requested_model": model,
-                    "status": status,
-                    "steps_completed": step - 1,
-                    "tool_trace": tool_trace,
-                    "error": err_str,
-                }
-
-            if isinstance(data, dict) and isinstance(data.get("usage"), dict):
-                u = data["usage"]
-                total_usage["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
-                total_usage["completion_tokens"] += int(u.get("completion_tokens") or 0)
-                total_usage["total_tokens"] += int(u.get("total_tokens") or 0)
-
-            choices = (data.get("choices") or []) if isinstance(data, dict) else []
-            if not choices:
-                err = "Empty choices from upstream."
-                TRACKER.finish_task(task_id, ok=False, error=err)
-                return {"ok": False, "task_id": task_id, "requested_model": model, "error": err}
-
-            actual_m = str(data.get("model") or model) if isinstance(data, dict) else model
-            TRACKER.update_task(task_id, actual_model=actual_m, usage=dict(total_usage))
-
-            msg = choices[0].get("message") or {}
-            tool_calls = msg.get("tool_calls") or []
-
-            if not tool_calls:
-                final_content = msg.get("content") or ""
-                TRACKER.add_step(task_id, f"第 {step} 轮生成最终分析结论")
-                TRACKER.finish_task(
-                    task_id,
-                    ok=True,
-                    actual_model=actual_m,
-                    result_preview=final_content,
-                    usage=dict(total_usage),
-                    fallback_from=fallback_from or "",
-                )
-                res_out: Dict[str, Any] = {
-                    "ok": True,
-                    "task_id": task_id,
-                    "requested_model": model,
-                    "actual_model": actual_m,
-                    "permission_policy": "strict_read_only_workspace_sandbox",
-                    "steps_used": step,
-                    "elapsed_seconds": round(time.time() - t0, 2),
-                    "tool_trace": tool_trace,
-                    "usage": total_usage,
-                    "content": final_content,
-                }
-                if fallback_from:
-                    res_out["fallback_from"] = fallback_from
-                return res_out
-
-            assistant_entry: Dict[str, Any] = {
-                "role": "assistant",
-                "content": msg.get("content") or "",
-                "tool_calls": tool_calls,
-            }
-            if msg.get("reasoning_content"):
-                assistant_entry["reasoning_content"] = msg["reasoning_content"]
-            messages.append(assistant_entry)
-
-            for tc in tool_calls:
-                fn = tc.get("function") or {}
-                fn_name = str(fn.get("name") or "")
-                raw_args = fn.get("arguments") or "{}"
-                try:
-                    fn_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                except Exception:
-                    fn_args = {}
-                tool_output, step_label, file_uri = _exec_explorer_tool(workspace_dir, fn_name, fn_args)
-                TRACKER.add_step(
-                    task_id,
-                    step_label,
-                    detail=json.dumps(fn_args, ensure_ascii=False),
-                    file_uri=file_uri,
-                    current_action=f"第 {step}/{max_steps} 轮：{step_label}",
-                )
-                tool_trace.append({"step": step, "tool": fn_name, "arguments": fn_args})
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": str(tc.get("id") or f"call_{step}"),
-                    "content": tool_output,
-                })
-
-        TRACKER.update_task(task_id, current_action="已达最大翻阅轮次，正在汇总最终结论...")
-        messages.append({
-            "role": "user",
-            "content": "You have reached the maximum exploration step limit. Summarize your findings now based on the files inspected so far.",
-        })
-        status, data = _http_json(
-            "POST",
-            f"{base_url}/chat/completions",
-            payload={"model": model, "messages": messages, "max_tokens": max_tokens, "stream": False},
-            timeout=180.0,
-        )
-        final_text = ""
-        ok = 200 <= status < 300
-        if ok and isinstance(data, dict):
-            choices = data.get("choices") or []
-            if choices:
-                final_text = (choices[0].get("message") or {}).get("content") or ""
-        TRACKER.finish_task(
-            task_id,
-            ok=ok,
-            actual_model=model,
-            result_preview=final_text,
-            error="" if ok else f"HTTP {status}",
-            usage=dict(total_usage),
-            fallback_from=fallback_from or "",
-        )
-        return {
-            "ok": ok,
-            "task_id": task_id,
-            "requested_model": model,
-            "permission_policy": "strict_read_only_workspace_sandbox",
-            "steps_used": max_steps,
-            "max_steps_reached": True,
-            "elapsed_seconds": round(time.time() - t0, 2),
-            "tool_trace": tool_trace,
-            "content": final_text,
-        }
-
-    try:
-        return _explore_inner()
-    except Exception as exc:
-        TRACKER.finish_task(task_id, ok=False, error=str(exc), fallback_from=fallback_from or "")
-        raise
+    if not envelope.get("ok"):
+        return envelope
+    binding = envelope.get("cache_pool_binding") or {}
+    gate = envelope.get("verification_gate") or {}
+    tel = envelope.get("telemetry") or {}
+    return {
+        "ok": True,
+        "task_id": envelope.get("task_id"),
+        "status": envelope.get("status"),
+        "requested_model": binding.get("model"),
+        "actual_model": binding.get("model"),
+        "gear": binding.get("gear"),
+        "pool_tag": binding.get("pool_tag"),
+        "escalated_from": binding.get("escalated_from"),
+        "permission_policy": "strict_read_only_workspace_sandbox",
+        "steps_used": gate.get("steps_consumed"),
+        "elapsed_seconds": gate.get("elapsed_seconds"),
+        "deliverables": envelope.get("deliverables"),
+        "telemetry": tel,
+        "usage": {
+            "prompt_tokens": tel.get("prompt_tokens", 0),
+            "completion_tokens": tel.get("total_output_tokens", 0),
+            "total_tokens": tel.get("total_tokens", 0),
+            "prompt_cache_hit_tokens": tel.get("prompt_cache_hit_tokens", 0),
+            "prompt_cache_miss_tokens": tel.get("prompt_cache_miss_tokens", 0),
+        },
+        "content": envelope.get("executive_summary", ""),
+    }
 
 
 def _find_codex_executable() -> Optional[str]:
@@ -1322,7 +1305,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "clear_finished", "probe_channels"],
+                    "enum": ["status", "clear_finished", "probe_channels", "clear_corpus_pools"],
                 },
                 "base_url": {"type": "string"},
             },
@@ -1371,8 +1354,22 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional local file paths to attach.",
                 },
-                "max_tokens": {"type": "integer", "description": "Max completion tokens (default 4096)."},
+                "max_tokens": {"type": "integer", "description": "Max completion tokens (auto-scaled by gear if omitted)."},
                 "temperature": {"type": "number", "description": "Optional sampling temperature."},
+                "gear": {
+                    "type": "string",
+                    "enum": ["auto", "G0", "G1", "G2", "G3"],
+                    "description": "Quantized reasoning gear: G0 (chat/no-CoT), G1 (low/25), G2 (high/75), G3 (max/100).",
+                },
+                "corpus_snapshot_id": {
+                    "type": "string",
+                    "description": "Optional Layer-2 frozen corpus snapshot ID for 95%+ KV prefix cache hit.",
+                },
+                "wire_dialect": {
+                    "type": "string",
+                    "enum": ["openai_compat", "vllm_native"],
+                    "description": "Wire format for reasoning_effort ('openai_compat' strings vs 'vllm_native' integers).",
+                },
                 "endpoint": {
                     "type": "string",
                     "enum": ["auto", "chat_completions", "responses"],
@@ -1401,6 +1398,19 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "system_prompt": {"type": "string"},
                 "file_paths": {"type": "array", "items": {"type": "string"}},
                 "max_tokens": {"type": "integer"},
+                "gear": {
+                    "type": "string",
+                    "enum": ["auto", "G0", "G1", "G2", "G3"],
+                    "description": "Optional reasoning gear applied across queried models.",
+                },
+                "corpus_snapshot_id": {
+                    "type": "string",
+                    "description": "Optional frozen corpus snapshot ID (automatically runs Anchor-Then-Burst pre-warm).",
+                },
+                "wire_dialect": {
+                    "type": "string",
+                    "enum": ["openai_compat", "vllm_native"],
+                },
                 "base_url": {"type": "string"},
             },
             "required": ["prompt", "models"],
@@ -1434,7 +1444,20 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 },
                 "max_tokens": {
                     "type": "integer",
-                    "description": "Max completion tokens per turn (default 4096).",
+                    "description": "Max completion tokens per turn (auto-scaled to 65K-131K by gear if omitted).",
+                },
+                "gear": {
+                    "type": "string",
+                    "enum": ["auto", "G0", "G1", "G2", "G3"],
+                    "description": "Quantized reasoning gear (default 'auto' with 4.08x KV cache defense).",
+                },
+                "corpus_snapshot_id": {
+                    "type": "string",
+                    "description": "Optional Layer-2 frozen corpus snapshot ID.",
+                },
+                "wire_dialect": {
+                    "type": "string",
+                    "enum": ["openai_compat", "vllm_native"],
                 },
                 "base_url": {
                     "type": "string",
@@ -1482,6 +1505,197 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 },
             },
             "required": ["prompt", "workspace_dir"],
+        },
+    },
+    {
+        "name": "ccswitch_corpus_snapshot",
+        "description": (
+            "Manage Layer-2 Cold-to-Hot Stratified Frozen Corpus Snapshots & Two-Phase 'Anchor-Then-Burst' "
+            "KV prefix pre-warming for DeepSeek-V4.1-Flash (`deepseek-flash`). Isolates git dirty files "
+            "into Layer-3 overrides while keeping clean git-HEAD baselines frozen in Layer-2, aligns "
+            "64-token boundaries, and audits static reference images against the 295,936-pixel ViT floor."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["build", "prewarm", "list", "delete", "clear"],
+                    "description": "Snapshot lifecycle operation (default 'build').",
+                },
+                "workspace_dir": {
+                    "type": "string",
+                    "description": "Workspace root directory (required for 'build').",
+                },
+                "corpus_snapshot_id": {
+                    "type": "string",
+                    "description": "Target snapshot ID (required for 'prewarm' or 'delete').",
+                },
+                "snapshot_label": {
+                    "type": "string",
+                    "description": "Optional short tag embedded in the generated corpus_snapshot_id.",
+                },
+                "include_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional subset of files/subdirectories to freeze into Layer 2.",
+                },
+                "file_globs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional filename globs (e.g. ['*.py', '*.md', '*.h']).",
+                },
+                "dirty_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Actively edited files to isolate into Layer-3 overrides (auto-merged with git status).",
+                },
+                "image_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional static reference diagrams/pinouts locked in Layer 2 (checked >= 295,936 px).",
+                },
+                "auto_extract_git_dirty": {
+                    "type": "boolean",
+                    "description": "Keep git-HEAD baseline in Layer 2 and move working-tree edits to Layer 3 (default true).",
+                },
+                "prewarm": {
+                    "type": "boolean",
+                    "description": "When action='build', immediately fire 1-token Anchor-Then-Burst pre-warm request.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Target model for pre-warming (default 'deepseek-flash').",
+                },
+                "gear": {
+                    "type": "string",
+                    "enum": ["G0", "G1", "G2", "G3"],
+                    "description": "Target reasoning gear pool to anchor (default 'G2').",
+                },
+                "wire_dialect": {
+                    "type": "string",
+                    "enum": ["openai_compat", "vllm_native"],
+                },
+                "base_url": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "ccswitch_dispatch_subagent",
+        "description": (
+            "Dispatch one or a parallel burst of Master-Worker sub-agent tickets (optimized for "
+            "`deepseek-flash` / V4.1-Flash). Enforces frozen Layer-0 canonical tools + Runner-side "
+            "`tool_allowlist`, quantized G0-G3 gearbox (`4.08x * E[K]` KV cache defense), Anchor-Then-Burst "
+            "cold-prefix fence, lossless tool-tail supervisor convergence, dead-loop G2->G3 escalation, "
+            "and returns stripped high-density Result Envelopes with KV cache hit telemetry."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_dir": {
+                    "type": "string",
+                    "description": "Absolute workspace root directory.",
+                },
+                "objective": {
+                    "type": "string",
+                    "description": "Single-ticket objective (omit when passing 'tickets' batch array).",
+                },
+                "tickets": {
+                    "type": "array",
+                    "description": "Optional batch of parallel sub-agent tickets sharing the same frozen corpus pool.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "objective": {"type": "string"},
+                            "tool_allowlist": {"type": "array", "items": {"type": "string"}},
+                            "entry_hints": {"type": "array", "items": {"type": "string"}},
+                            "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                            "complexity": {"type": "string", "enum": ["trivial", "standard", "hard"]},
+                            "requires_reasoning": {"type": "boolean"},
+                            "gear": {"type": "string", "enum": ["auto", "G0", "G1", "G2", "G3"]},
+                            "max_react_steps": {"type": "integer"},
+                        },
+                        "required": ["objective"],
+                    },
+                },
+                "corpus_snapshot_id": {
+                    "type": "string",
+                    "description": "Optional frozen Layer-2 snapshot ID (shared across single or batch tickets).",
+                },
+                "auto_build_snapshot": {
+                    "type": "boolean",
+                    "description": "Automatically build & anchor a workspace frozen snapshot before running batch tickets.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Target model ID (defaults to 'deepseek-flash').",
+                },
+                "gear": {
+                    "type": "string",
+                    "enum": ["auto", "G0", "G1", "G2", "G3"],
+                    "description": "Reasoning gear override (default 'auto' via 4.08x multi-step break-even router).",
+                },
+                "complexity": {
+                    "type": "string",
+                    "enum": ["trivial", "standard", "hard"],
+                    "description": "Task complexity profile for automatic G0-G3 routing (default 'standard').",
+                },
+                "requires_reasoning": {
+                    "type": "boolean",
+                    "description": "Set false for pure extraction/JSON formatting to use G0 direct chat tier.",
+                },
+                "tool_allowlist": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": list(ALL_FROZEN_TOOL_NAMES),
+                    },
+                    "description": "Subset of frozen tools permitted for this ticket (enforced locally by Runner).",
+                },
+                "entry_hints": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional starting file paths or symbols.",
+                },
+                "acceptance_criteria": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional verification criteria.",
+                },
+                "dirty_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional modified files to inject as Layer-3 live overrides.",
+                },
+                "verification_phase_prompt": {
+                    "type": "string",
+                    "description": "Optional Phase-2 verification prompt (triggers explicit mid-turn system drop_thinking GC).",
+                },
+                "max_react_steps": {
+                    "type": "integer",
+                    "description": "Max ReAct tool turns per ticket (default 12, max 24).",
+                },
+                "max_output_tokens": {
+                    "type": "integer",
+                    "description": "Max output tokens per turn (defaults to 65536 for G1/G2, 131072 for G3).",
+                },
+                "schedule_policy": {
+                    "type": "string",
+                    "enum": ["REALTIME", "OFFPEAK_DEFER_IF_PEAK"],
+                    "description": "Execution timing policy relative to DeepSeek UTC 50% off-peak windows.",
+                },
+                "wire_dialect": {
+                    "type": "string",
+                    "enum": ["openai_compat", "vllm_native"],
+                    "description": "Wire dialect ('openai_compat' default for CC Switch/Official API; 'vllm_native' for integer effort).",
+                },
+                "auto_escalate_on_stall": {
+                    "type": "boolean",
+                    "description": "Auto-escalate to G3 when circuit breaker trips on 2 identical tool faults (default true).",
+                },
+                "base_url": {"type": "string"},
+            },
+            "required": ["workspace_dir"],
         },
     },
 ]
@@ -1532,6 +1746,8 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             TRACKER.clear_finished()
         elif action == "probe_channels":
             _run_full_channel_probe(base_url)
+        elif action == "clear_corpus_pools":
+            CORPUS_MGR.clear_all()
         snap = TRACKER.snapshot(base_url)
         return {
             "content": [{"type": "text", "text": json.dumps(snap, ensure_ascii=False)}],
@@ -1588,8 +1804,11 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             full_prompt = _attach_files_to_prompt(str(prompt), args.get("file_paths"), task_id=task_id)
             TRACKER.add_step(task_id, f"发送推理请求至 {model}", current_action=f"等待 {model} 生成回复...")
 
-            max_toks = int(args.get("max_tokens") or 4096)
+            max_toks = int(args["max_tokens"]) if args.get("max_tokens") else None
             ep = str(args.get("endpoint") or "auto")
+            gear_arg = args.get("gear")
+            dialect_arg = str(args.get("wire_dialect") or "openai_compat")
+            snap_id = args.get("corpus_snapshot_id")
             res = _call_model(
                 base_url=base_url,
                 model=str(model),
@@ -1598,6 +1817,9 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                 temperature=args.get("temperature"),
                 max_tokens=max_toks,
                 endpoint=ep,
+                gear=gear_arg,
+                wire_dialect=dialect_arg,
+                corpus_snapshot_id=snap_id,
             )
 
             if not res.get("ok") and not explicit_model and res.get("status") in (502, 503, 504):
@@ -1619,6 +1841,9 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                         temperature=args.get("temperature"),
                         max_tokens=max_toks,
                         endpoint=ep,
+                        gear=gear_arg,
+                        wire_dialect=dialect_arg,
+                        corpus_snapshot_id=snap_id,
                     )
                     if fb_res.get("ok"):
                         fb_res["fallback_from"] = original_model
@@ -1638,6 +1863,13 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             usage=res.get("usage"),
             fallback_from=str(res.get("fallback_from") or ""),
         )
+        TRACKER.update_task(
+            task_id,
+            gear=str(res.get("gear") or ""),
+            pool_tag=str(res.get("pool_tag") or ""),
+            corpus_snapshot_id=str(args.get("corpus_snapshot_id") or ""),
+            kv_telemetry=res.get("kv_telemetry"),
+        )
         return {
             "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
             "isError": not res.get("ok", False),
@@ -1652,10 +1884,31 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                 "isError": True,
             }
         full_prompt = _attach_files_to_prompt(str(prompt), args.get("file_paths"))
-        max_tokens = int(args.get("max_tokens") or 4096)
+        max_tokens = int(args["max_tokens"]) if args.get("max_tokens") else None
         sys_prompt = args.get("system_prompt")
+        gear_arg = args.get("gear")
+        snap_id = args.get("corpus_snapshot_id")
+        dialect_arg = str(args.get("wire_dialect") or "openai_compat")
         limited_models = [str(m) for m in models[:5]]
         group_tag = f"多模型会诊 ({len(limited_models)} 模型)"
+
+        # Anchor-Then-Burst fence if multiple DeepSeek requests share a frozen snapshot
+        if snap_id and CORPUS_MGR.get_internal(snap_id):
+            snap_rec = CORPUS_MGR.get_internal(snap_id)
+            dec = route_reasoning_gear(
+                TaskProfile(prefix_tokens=int(snap_rec["estimated_prefix_tokens"]) if snap_rec else 0),
+                explicit_gear=gear_arg if (gear_arg and gear_arg.lower() != "auto") else None,
+            )
+            for ds_m in {m for m in limited_models if "deepseek" in m.lower()}:
+                CORPUS_MGR.ensure_anchor_prewarmed(
+                    snapshot_id=snap_id,
+                    model=ds_m,
+                    decision=dec,
+                    wire_dialect=dialect_arg,
+                    base_url=base_url,
+                    http_json_fn=_http_json,
+                    include_frozen_tools=False,
+                )
 
         def _call_tracked(m_id: str) -> Dict[str, Any]:
             tid = TRACKER.start_task(
@@ -1673,7 +1926,18 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                         file_uri=_path_to_file_uri(fp),
                     )
                 TRACKER.add_step(tid, f"并发请求模型 {m_id}", current_action=f"{m_id} 正在并行推理中...")
-                r = _call_model(base_url, m_id, full_prompt, sys_prompt, None, max_tokens, "auto")
+                r = _call_model(
+                    base_url,
+                    m_id,
+                    full_prompt,
+                    sys_prompt,
+                    None,
+                    max_tokens,
+                    "auto",
+                    gear=gear_arg,
+                    wire_dialect=dialect_arg,
+                    corpus_snapshot_id=snap_id,
+                )
                 r["task_id"] = tid
                 TRACKER.finish_task(
                     tid,
@@ -1682,6 +1946,13 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                     result_preview=str(r.get("content") or ""),
                     error=str(r.get("error") or ""),
                     usage=r.get("usage"),
+                )
+                TRACKER.update_task(
+                    tid,
+                    gear=str(r.get("gear") or ""),
+                    pool_tag=str(r.get("pool_tag") or ""),
+                    corpus_snapshot_id=str(snap_id or ""),
+                    kv_telemetry=r.get("kv_telemetry"),
                 )
                 return r
             except Exception as exc:
@@ -1719,7 +1990,10 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             prompt=str(prompt),
             explicit_model=args.get("model"),
             max_steps=int(args.get("max_steps") or 8),
-            max_tokens=int(args.get("max_tokens") or 4096),
+            max_tokens=int(args["max_tokens"]) if args.get("max_tokens") else None,
+            gear=args.get("gear"),
+            corpus_snapshot_id=args.get("corpus_snapshot_id"),
+            wire_dialect=str(args.get("wire_dialect") or "openai_compat"),
         )
         return {
             "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
@@ -1745,6 +2019,254 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
             "isError": not res.get("ok", False),
+        }
+
+    if name == "ccswitch_corpus_snapshot":
+        action = str(args.get("action") or "build")
+        if action == "list":
+            pools = CORPUS_MGR.list_public()
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "ok": True,
+                                "frozen_tools_hash": FROZEN_TOOLS_HASH,
+                                "total_snapshots": len(pools),
+                                "snapshots": pools,
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
+                    }
+                ],
+                "isError": False,
+            }
+        if action == "clear":
+            removed = CORPUS_MGR.clear_all()
+            return {
+                "content": [{"type": "text", "text": json.dumps({"ok": True, "cleared_count": removed}, indent=2)}],
+                "isError": False,
+            }
+        if action == "delete":
+            sid = str(args.get("corpus_snapshot_id") or "")
+            if not sid:
+                return {"content": [{"type": "text", "text": "corpus_snapshot_id is required for delete"}], "isError": True}
+            deleted = CORPUS_MGR.delete_snapshot(sid)
+            return {
+                "content": [{"type": "text", "text": json.dumps({"ok": deleted, "corpus_snapshot_id": sid}, indent=2)}],
+                "isError": not deleted,
+            }
+        if action == "prewarm":
+            sid = str(args.get("corpus_snapshot_id") or "")
+            rec = CORPUS_MGR.get_internal(sid)
+            if not rec:
+                return {"content": [{"type": "text", "text": f"Unknown corpus_snapshot_id: {sid}"}], "isError": True}
+            model_id = str(args.get("model") or "deepseek-flash")
+            gear_code = str(args.get("gear") or "G2")
+            dialect = str(args.get("wire_dialect") or "openai_compat")
+            dec = route_reasoning_gear(
+                TaskProfile(prefix_tokens=int(rec["estimated_prefix_tokens"])),
+                explicit_gear=gear_code,
+            )
+            anchor = CORPUS_MGR.ensure_anchor_prewarmed(
+                snapshot_id=sid,
+                model=model_id,
+                decision=dec,
+                wire_dialect=dialect,
+                base_url=base_url,
+                http_json_fn=_http_json,
+                include_frozen_tools=True,
+                force=True,
+            )
+            return {
+                "content": [{"type": "text", "text": json.dumps(anchor, ensure_ascii=False, indent=2)}],
+                "isError": not anchor.get("ok", False),
+            }
+
+        # Default action == "build"
+        ws_dir = str(args.get("workspace_dir") or "")
+        if not ws_dir:
+            return {"content": [{"type": "text", "text": "'workspace_dir' is required for action='build'"}], "isError": True}
+        snap_pub = CORPUS_MGR.build_snapshot(
+            workspace_dir=ws_dir,
+            snapshot_label=str(args.get("snapshot_label") or ""),
+            include_paths=args.get("include_paths"),
+            file_globs=args.get("file_globs"),
+            dirty_files=args.get("dirty_files"),
+            image_paths=args.get("image_paths"),
+            auto_extract_git_dirty=bool(args.get("auto_extract_git_dirty", True)),
+        )
+        if args.get("prewarm"):
+            sid = snap_pub["corpus_snapshot_id"]
+            model_id = str(args.get("model") or "deepseek-flash")
+            gear_code = str(args.get("gear") or "G2")
+            dialect = str(args.get("wire_dialect") or "openai_compat")
+            dec = route_reasoning_gear(
+                TaskProfile(prefix_tokens=int(snap_pub["estimated_prefix_tokens"])),
+                explicit_gear=gear_code,
+            )
+            snap_pub["anchor_prewarm"] = CORPUS_MGR.ensure_anchor_prewarmed(
+                snapshot_id=sid,
+                model=model_id,
+                decision=dec,
+                wire_dialect=dialect,
+                base_url=base_url,
+                http_json_fn=_http_json,
+                include_frozen_tools=True,
+            )
+        return {
+            "content": [{"type": "text", "text": json.dumps(snap_pub, ensure_ascii=False, indent=2)}],
+            "isError": False,
+        }
+
+    if name == "ccswitch_dispatch_subagent":
+        workspace_dir = str(args.get("workspace_dir") or "")
+        if not workspace_dir:
+            return {"content": [{"type": "text", "text": "'workspace_dir' is required."}], "isError": True}
+
+        tickets_arg = args.get("tickets")
+        objective_arg = args.get("objective")
+        if not tickets_arg and not objective_arg:
+            return {
+                "content": [{"type": "text", "text": "Provide either 'objective' (single ticket) or 'tickets' (parallel burst array)."}],
+                "isError": True,
+            }
+
+        snap_id = args.get("corpus_snapshot_id")
+        model_id = args.get("model") or "deepseek-flash"
+        dialect = str(args.get("wire_dialect") or "openai_compat")
+        shared_gear = args.get("gear")
+
+        # Auto-build stratified Layer-2 snapshot when requested (or for multi-ticket bursts)
+        auto_build = bool(args.get("auto_build_snapshot", False))
+        if not snap_id and auto_build:
+            built = CORPUS_MGR.build_snapshot(
+                workspace_dir=workspace_dir,
+                snapshot_label="auto_pool",
+                dirty_files=args.get("dirty_files"),
+            )
+            snap_id = built["corpus_snapshot_id"]
+
+        # Single-ticket execution
+        if not tickets_arg:
+            env = run_master_worker_ticket(
+                base_url=base_url,
+                workspace_dir=workspace_dir,
+                objective=str(objective_arg),
+                http_json_fn=_http_json,
+                pick_online_model_fn=_pick_first_online_model,
+                base_exec_explorer_fn=_exec_explorer_tool,
+                corpus_mgr=CORPUS_MGR,
+                tracker=TRACKER,
+                explicit_model=args.get("model"),
+                default_model="deepseek-flash",
+                corpus_snapshot_id=snap_id,
+                explicit_gear=shared_gear if (shared_gear and shared_gear.lower() != "auto") else None,
+                complexity=args.get("complexity") or "standard",
+                requires_reasoning=bool(args.get("requires_reasoning", True)),
+                wire_dialect=dialect,
+                tool_allowlist=args.get("tool_allowlist"),
+                entry_hints=args.get("entry_hints"),
+                acceptance_criteria=args.get("acceptance_criteria"),
+                dirty_files=args.get("dirty_files"),
+                verification_phase_prompt=args.get("verification_phase_prompt"),
+                max_react_steps=int(args.get("max_react_steps") or 12),
+                max_output_tokens=int(args["max_output_tokens"]) if args.get("max_output_tokens") else None,
+                schedule_policy=str(args.get("schedule_policy") or "REALTIME"),
+                auto_escalate_on_stall=bool(args.get("auto_escalate_on_stall", True)),
+            )
+            return {
+                "content": [{"type": "text", "text": json.dumps(env, ensure_ascii=False, indent=2)}],
+                "isError": not env.get("ok", True) if env.get("status") != "DEFERRED_PEAK" else False,
+            }
+
+        # Multi-ticket Two-Phase `Anchor-Then-Burst` parallel execution!
+        ticket_list = list(tickets_arg)[:8]
+        anchor_report = None
+        if snap_id and CORPUS_MGR.get_internal(snap_id):
+            rec = CORPUS_MGR.get_internal(snap_id)
+            anchor_dec = route_reasoning_gear(
+                TaskProfile(
+                    prefix_tokens=int(rec["estimated_prefix_tokens"]) if rec else 0,
+                    complexity=args.get("complexity") or "standard",
+                    requires_reasoning=bool(args.get("requires_reasoning", True)),
+                    expected_react_steps=6,
+                ),
+                explicit_gear=shared_gear if (shared_gear and shared_gear.lower() != "auto") else None,
+            )
+            anchor_report = CORPUS_MGR.ensure_anchor_prewarmed(
+                snapshot_id=snap_id,
+                model=str(model_id),
+                decision=anchor_dec,
+                wire_dialect=dialect,
+                base_url=base_url,
+                http_json_fn=_http_json,
+                include_frozen_tools=True,
+            )
+
+        batch_label = f"并发子代理集群 ({len(ticket_list)} 工单)"
+
+        def _run_one(idx: int, item: Dict[str, Any]) -> Dict[str, Any]:
+            t_gear = item.get("gear") or shared_gear
+            return run_master_worker_ticket(
+                base_url=base_url,
+                workspace_dir=workspace_dir,
+                objective=str(item.get("objective") or f"Ticket #{idx + 1}"),
+                http_json_fn=_http_json,
+                pick_online_model_fn=_pick_first_online_model,
+                base_exec_explorer_fn=_exec_explorer_tool,
+                corpus_mgr=CORPUS_MGR,
+                tracker=TRACKER,
+                explicit_model=args.get("model"),
+                default_model="deepseek-flash",
+                corpus_snapshot_id=snap_id,
+                explicit_gear=t_gear if (t_gear and str(t_gear).lower() != "auto") else None,
+                complexity=item.get("complexity") or args.get("complexity") or "standard",
+                requires_reasoning=bool(item.get("requires_reasoning", args.get("requires_reasoning", True))),
+                wire_dialect=dialect,
+                tool_allowlist=item.get("tool_allowlist") or args.get("tool_allowlist"),
+                entry_hints=item.get("entry_hints") or args.get("entry_hints"),
+                acceptance_criteria=item.get("acceptance_criteria") or args.get("acceptance_criteria"),
+                dirty_files=args.get("dirty_files"),
+                max_react_steps=int(item.get("max_react_steps") or args.get("max_react_steps") or 12),
+                max_output_tokens=int(args["max_output_tokens"]) if args.get("max_output_tokens") else None,
+                schedule_policy=str(args.get("schedule_policy") or "REALTIME"),
+                auto_prewarm=False,  # Already anchored at batch barrier!
+                auto_escalate_on_stall=bool(args.get("auto_escalate_on_stall", True)),
+                group_label=batch_label,
+            )
+
+        envelopes: List[Dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(ticket_list))) as pool:
+            futs = [pool.submit(_run_one, i, tk) for i, tk in enumerate(ticket_list)]
+            for fut in futs:
+                envelopes.append(fut.result())
+
+        tot_hit = sum(int((e.get("telemetry") or {}).get("prompt_cache_hit_tokens") or 0) for e in envelopes)
+        tot_miss = sum(int((e.get("telemetry") or {}).get("prompt_cache_miss_tokens") or 0) for e in envelopes)
+        denom = tot_hit + tot_miss
+        batch_out = {
+            "protocol_version": "1.3",
+            "ok": any(e.get("ok") for e in envelopes),
+            "corpus_snapshot_id": snap_id,
+            "frozen_tools_hash": FROZEN_TOOLS_HASH,
+            "anchor_prewarm": anchor_report,
+            "batch_telemetry": {
+                "ticket_count": len(envelopes),
+                "prompt_cache_hit_tokens": tot_hit,
+                "prompt_cache_miss_tokens": tot_miss,
+                "batch_cache_hit_ratio": round(tot_hit / denom, 4) if denom > 0 else 0.0,
+                "relay_pool_jitter_warning": any(
+                    bool((e.get("telemetry") or {}).get("relay_pool_jitter_warning")) for e in envelopes
+                ),
+            },
+            "results": envelopes,
+        }
+        return {
+            "content": [{"type": "text", "text": json.dumps(batch_out, ensure_ascii=False, indent=2)}],
+            "isError": not batch_out["ok"],
         }
 
     return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
@@ -1806,7 +2328,7 @@ def main() -> None:
                                 "tools": {"listChanged": False},
                                 "resources": {"listChanged": False},
                             },
-                            "serverInfo": {"name": "ccswitch", "version": "1.2.0"},
+                            "serverInfo": {"name": "ccswitch", "version": "1.3.0"},
                         },
                     },
                     framing,

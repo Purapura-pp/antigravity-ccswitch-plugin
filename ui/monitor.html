@@ -280,9 +280,73 @@ html, body {
   white-space: nowrap;
 }
 .b-explore { background: var(--accent-bg); color: var(--accent); }
+.b-subagent { background: var(--ok-bg); color: var(--ok); }
 .b-codex { background: var(--purple-bg); color: var(--purple); }
 .b-panel { background: var(--warn-bg); color: var(--warn); }
 .b-chat { background: var(--surface-alt); color: var(--fg); }
+.b-gear {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  border: 1px solid var(--border);
+}
+.g-g0 { background: var(--surface-alt); color: var(--muted); }
+.g-g1 { background: var(--accent-bg); color: var(--accent); border-color: rgba(56, 189, 248, 0.35); }
+.g-g2 { background: var(--ok-bg); color: var(--ok); border-color: rgba(52, 211, 153, 0.35); }
+.g-g3 { background: var(--purple-bg); color: var(--purple); border-color: rgba(167, 139, 250, 0.40); }
+.g-esc { background: var(--warn-bg); color: var(--warn); border-color: rgba(251, 191, 36, 0.45); }
+.kv-strip {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.kv-metrics {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.kv-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-family: var(--mono);
+  font-size: 10.8px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.kv-good { background: var(--ok-bg); color: var(--ok); border-color: rgba(52, 211, 153, 0.35); }
+.kv-warn { background: var(--warn-bg); color: var(--warn); border-color: rgba(251, 191, 36, 0.45); }
+.kv-neutral { background: var(--surface-alt); color: var(--muted); }
+.jitter-alert {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: var(--warn);
+  font-size: 11.2px;
+  line-height: 1.4;
+}
+.pool-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+}
 .b-model {
   font-family: var(--mono);
   font-weight: 600;
@@ -449,6 +513,15 @@ details.result-details summary {
     </div>
   </div>
 
+  <div class="kv-strip" id="kv-strip">
+    <div class="kv-metrics" id="kv-metrics-row"></div>
+    <div class="jitter-alert" id="jitter-alert" style="display:none"></div>
+    <div class="pool-row" id="pool-row" style="display:none">
+      <div class="chip-list" id="pool-chips"></div>
+      <button type="button" class="open-file-link" id="clear-pools-btn" title="清空内存中的 Layer-2 冻结语料快照">清空语料池</button>
+    </div>
+  </div>
+
   <div class="probe-box" id="probe-box" style="display:none">
     <div class="probe-head">
       <span id="probe-title">上游渠道健康状态</span>
@@ -471,10 +544,83 @@ details.result-details summary {
     pollInFlight: false,
     snapshot: null,
     openDetailsIds: new Set(),
+    lastKvSig: "",
+    lastPoolsSig: "",
+    lastProbeSig: "",
   };
+
+  const cardRegistry = new Map();
+  const scrollMemory = new Map();
+  let emptyBoxEl = null;
+  let lastReportedW = 0;
+  let lastReportedH = 0;
 
   let nextRpcId = 1;
   const pendingRpc = new Map();
+
+  function setText(el, val) {
+    const s = val == null ? "" : String(val);
+    if (el.textContent !== s) el.textContent = s;
+  }
+
+  function setClass(el, cls) {
+    if (el.className !== cls) el.className = cls;
+  }
+
+  function setDisplay(el, disp) {
+    if (el.style.display !== disp) el.style.display = disp;
+  }
+
+  function setTitle(el, val) {
+    const s = val == null ? "" : String(val);
+    if (el.title !== s) el.title = s;
+  }
+
+  function getScrollMem(taskId) {
+    let mem = scrollMemory.get(taskId);
+    if (!mem) {
+      mem = { stepsTop: 0, stepsPinned: null, previewTop: 0 };
+      scrollMemory.set(taskId, mem);
+    }
+    return mem;
+  }
+
+  function snapshotCardScroll(refs, taskId) {
+    if (!refs || !refs.card || !refs.card.isConnected) return;
+    const mem = getScrollMem(taskId);
+    if (refs.stepsBox && refs.stepsBox.style.display !== "none") {
+      mem.stepsTop = refs.stepsBox.scrollTop;
+      mem.stepsPinned = refs.stepsPinnedBottom;
+    }
+    if (refs.detailsEl && refs.detailsEl.open && refs.previewPre) {
+      mem.previewTop = refs.previewPre.scrollTop;
+    }
+  }
+
+  function restoreCardScroll(refs, taskId, isRunning) {
+    if (!refs) return;
+    const mem = scrollMemory.get(taskId);
+    if (refs.stepsBox && refs.stepsBox.style.display !== "none") {
+      if (mem && mem.stepsTop > 0 && !(isRunning && refs.stepsPinnedBottom)) {
+        refs.suppressStepsScrollEvt = true;
+        refs.stepsBox.scrollTop = mem.stepsTop;
+        refs.suppressStepsScrollEvt = false;
+      } else if (isRunning && refs.stepsPinnedBottom) {
+        refs.suppressStepsScrollEvt = true;
+        refs.stepsBox.scrollTop = refs.stepsBox.scrollHeight;
+        refs.suppressStepsScrollEvt = false;
+      } else if (mem && mem.stepsTop > 0) {
+        refs.suppressStepsScrollEvt = true;
+        refs.stepsBox.scrollTop = mem.stepsTop;
+        refs.suppressStepsScrollEvt = false;
+      }
+    }
+    if (refs.detailsEl && refs.detailsEl.open && refs.previewPre && mem && mem.previewTop > 0) {
+      refs.suppressPreviewScrollEvt = true;
+      refs.previewPre.scrollTop = mem.previewTop;
+      refs.suppressPreviewScrollEvt = false;
+    }
+  }
 
   function postToHost(msg) {
     try {
@@ -519,9 +665,23 @@ details.result-details summary {
     }
   }
 
+  let activeStepsPointerRefs = null;
+  function clearStepsPointerDown() {
+    if (activeStepsPointerRefs) {
+      activeStepsPointerRefs.isPointerDownSteps = false;
+      activeStepsPointerRefs = null;
+    }
+  }
+  window.addEventListener("pointerup", clearStepsPointerDown);
+  window.addEventListener("pointercancel", clearStepsPointerDown);
+  window.addEventListener("blur", clearStepsPointerDown);
+
   function reportSize() {
     const h = Math.max(240, Math.ceil(document.body.scrollHeight || 300));
     const w = Math.max(320, Math.ceil(document.documentElement.clientWidth || 420));
+    if (w === lastReportedW && h === lastReportedH) return;
+    lastReportedW = w;
+    lastReportedH = h;
     sendNotification("ui/notifications/size-changed", { width: w, height: h });
   }
 
@@ -544,10 +704,30 @@ details.result-details summary {
   }
 
   function kindMeta(kind) {
+    if (kind === "subagent") return { label: "主从子代理", cls: "b-subagent" };
     if (kind === "explore") return { label: "自主翻阅代理", cls: "b-explore" };
     if (kind === "codex") return { label: "Codex 工具链", cls: "b-codex" };
     if (kind === "panel") return { label: "多模型会诊", cls: "b-panel" };
     return { label: "模型顾问", cls: "b-chat" };
+  }
+
+  function formatTok(n) {
+    const v = Number(n || 0);
+    if (v >= 1000000) return (v / 1000000).toFixed(2) + "M";
+    if (v >= 1000) return (v / 1000).toFixed(1) + "k";
+    return String(v);
+  }
+
+  function gearMeta(gear, poolTag, escalatedFrom) {
+    if (!gear) return null;
+    if (escalatedFrom) {
+      return { text: escalatedFrom + " -> " + gear + " 升档", cls: "g-esc" };
+    }
+    if (gear === "G0") return { text: "G0 直出", cls: "g-g0" };
+    if (gear === "G1") return { text: "G1 轻骑(25)", cls: "g-g1" };
+    if (gear === "G3") return { text: "G3 攻坚(100)", cls: "g-g3" };
+    if (poolTag === "G2_SHARED_LOCKED") return { text: "G2 锁死缓存(75)", cls: "g-g2" };
+    return { text: "G2 主力(75)", cls: "g-g2" };
   }
 
   function formatTime(unixSec) {
@@ -564,6 +744,443 @@ details.result-details summary {
     }).catch(function() {});
   }
 
+  function stepSignature(step) {
+    return (
+      String(step.ts || "") + "|" +
+      String(Number(step.rel_s || 0).toFixed(1)) + "|" +
+      String(step.label || "") + "|" +
+      String(step.file_uri || "")
+    );
+  }
+
+  function buildStepRow(step) {
+    const sRow = document.createElement("div");
+    sRow.className = "step-row";
+
+    const sLeft = document.createElement("div");
+    sLeft.className = "step-left";
+
+    const tSpan = document.createElement("span");
+    tSpan.className = "step-time";
+    tSpan.textContent = "+" + Number(step.rel_s || 0).toFixed(1) + "s";
+    sLeft.appendChild(tSpan);
+
+    const lSpan = document.createElement("span");
+    lSpan.className = "step-label";
+    lSpan.textContent = step.label || "";
+    sLeft.appendChild(lSpan);
+    sRow.appendChild(sLeft);
+
+    if (step.file_uri) {
+      const uri = step.file_uri;
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "open-file-link";
+      openBtn.textContent = "打开文件";
+      openBtn.addEventListener("click", function() {
+        openFileInSidePane(uri);
+      });
+      sRow.appendChild(openBtn);
+    }
+    return sRow;
+  }
+
+  function createTaskCard(taskId, initialIsRunning) {
+    const card = document.createElement("div");
+    card.className = "task-card";
+    card.setAttribute("data-task-id", taskId);
+
+    const top = document.createElement("div");
+    top.className = "card-top";
+
+    const badges = document.createElement("div");
+    badges.className = "badges";
+
+    const kindBadge = document.createElement("span");
+    badges.appendChild(kindBadge);
+
+    const modelBadge = document.createElement("span");
+    modelBadge.className = "badge b-model";
+    badges.appendChild(modelBadge);
+
+    const modeBadge = document.createElement("span");
+    modeBadge.style.display = "none";
+    badges.appendChild(modeBadge);
+
+    const poolBadge = document.createElement("span");
+    poolBadge.className = "badge b-perm";
+    poolBadge.style.display = "none";
+    badges.appendChild(poolBadge);
+
+    top.appendChild(badges);
+
+    const statusTag = document.createElement("span");
+    const pulseDot = document.createElement("span");
+    pulseDot.className = "dot dot-pulse";
+    pulseDot.style.display = "none";
+    const statusText = document.createTextNode("");
+    statusTag.appendChild(pulseDot);
+    statusTag.appendChild(statusText);
+    top.appendChild(statusTag);
+    card.appendChild(top);
+
+    const titleEl = document.createElement("p");
+    titleEl.className = "task-title";
+    card.appendChild(titleEl);
+
+    const wsEl = document.createElement("div");
+    wsEl.className = "task-ws";
+    wsEl.style.display = "none";
+    card.appendChild(wsEl);
+
+    const liveActionEl = document.createElement("div");
+    liveActionEl.className = "live-action";
+    liveActionEl.style.display = "none";
+    card.appendChild(liveActionEl);
+
+    const stepsBox = document.createElement("div");
+    stepsBox.className = "steps-box";
+    stepsBox.style.display = "none";
+    card.appendChild(stepsBox);
+
+    const foot = document.createElement("div");
+    foot.className = "meta-foot";
+    const startText = document.createElement("span");
+    foot.appendChild(startText);
+
+    const rightFoot = document.createElement("div");
+    rightFoot.style.display = "flex";
+    rightFoot.style.alignItems = "center";
+    rightFoot.style.gap = "6px";
+    rightFoot.style.flexWrap = "wrap";
+
+    const kvTag = document.createElement("span");
+    kvTag.style.padding = "1px 5px";
+    kvTag.style.fontSize = "10.2px";
+    kvTag.style.display = "none";
+    rightFoot.appendChild(kvTag);
+
+    const stripTag = document.createElement("span");
+    stripTag.className = "kv-pill kv-neutral";
+    stripTag.style.padding = "1px 5px";
+    stripTag.style.fontSize = "10.2px";
+    stripTag.title = "网关计费含思考 Token，但响应报文剥离了 reasoning_content 正文（已自动启用兼容回传保护）";
+    stripTag.textContent = "网关剥离CoT";
+    stripTag.style.display = "none";
+    rightFoot.appendChild(stripTag);
+
+    const usageSpan = document.createElement("span");
+    usageSpan.style.display = "none";
+    rightFoot.appendChild(usageSpan);
+
+    foot.appendChild(rightFoot);
+    card.appendChild(foot);
+
+    const detailsEl = document.createElement("details");
+    detailsEl.className = "result-details";
+    detailsEl.setAttribute("data-task-id", taskId);
+    detailsEl.style.display = "none";
+
+    const summaryEl = document.createElement("summary");
+    detailsEl.appendChild(summaryEl);
+
+    const previewPre = document.createElement("pre");
+    previewPre.className = "preview-pre";
+    detailsEl.appendChild(previewPre);
+    card.appendChild(detailsEl);
+
+    const savedMem = scrollMemory.get(taskId);
+    const initialPinned = (savedMem && savedMem.stepsPinned !== null)
+      ? Boolean(savedMem.stepsPinned)
+      : Boolean(initialIsRunning);
+
+    const refs = {
+      taskId: taskId,
+      card: card,
+      kindBadge: kindBadge,
+      modelBadge: modelBadge,
+      modeBadge: modeBadge,
+      poolBadge: poolBadge,
+      statusTag: statusTag,
+      pulseDot: pulseDot,
+      statusText: statusText,
+      titleEl: titleEl,
+      wsEl: wsEl,
+      liveActionEl: liveActionEl,
+      stepsBox: stepsBox,
+      stepKeys: [],
+      stepsPinnedBottom: initialPinned,
+      isPointerDownSteps: false,
+      suppressStepsScrollEvt: false,
+      startText: startText,
+      kvTag: kvTag,
+      stripTag: stripTag,
+      usageSpan: usageSpan,
+      detailsEl: detailsEl,
+      summaryEl: summaryEl,
+      previewPre: previewPre,
+      lastPreviewText: null,
+      suppressPreviewScrollEvt: false,
+      detailsInitialized: false,
+      autoOpenedForError: false,
+    };
+
+    stepsBox.addEventListener("pointerdown", function() {
+      refs.isPointerDownSteps = true;
+      activeStepsPointerRefs = refs;
+    });
+
+    stepsBox.addEventListener("scroll", function() {
+      if (refs.suppressStepsScrollEvt) return;
+      const dist = stepsBox.scrollHeight - stepsBox.scrollTop - stepsBox.clientHeight;
+      refs.stepsPinnedBottom = dist <= 16;
+      const mem = getScrollMem(taskId);
+      mem.stepsTop = stepsBox.scrollTop;
+      mem.stepsPinned = refs.stepsPinnedBottom;
+    }, { passive: true });
+
+    previewPre.addEventListener("scroll", function() {
+      if (refs.suppressPreviewScrollEvt) return;
+      getScrollMem(taskId).previewTop = previewPre.scrollTop;
+    }, { passive: true });
+
+    detailsEl.addEventListener("toggle", function() {
+      if (detailsEl.open) {
+        state.openDetailsIds.add(taskId);
+      } else {
+        state.openDetailsIds.delete(taskId);
+      }
+      reportSize();
+    });
+
+    return refs;
+  }
+
+  function syncStepsBox(refs, steps, isRunning) {
+    const taskId = refs.taskId;
+    if (!steps || steps.length === 0) {
+      if (refs.stepKeys.length > 0) {
+        refs.stepsBox.textContent = "";
+        refs.stepKeys = [];
+      }
+      setDisplay(refs.stepsBox, "none");
+      return;
+    }
+
+    setDisplay(refs.stepsBox, "flex");
+    const newKeys = steps.map(stepSignature);
+    const oldKeys = refs.stepKeys;
+
+    if (newKeys.length === oldKeys.length) {
+      let allSame = true;
+      for (let i = 0; i < newKeys.length; i++) {
+        if (newKeys[i] !== oldKeys[i]) {
+          allSame = false;
+          break;
+        }
+      }
+      if (allSame) return;
+    }
+
+    let isAppendOnly = oldKeys.length > 0 && newKeys.length > oldKeys.length;
+    if (isAppendOnly) {
+      for (let i = 0; i < oldKeys.length; i++) {
+        if (newKeys[i] !== oldKeys[i]) {
+          isAppendOnly = false;
+          break;
+        }
+      }
+    }
+
+    if (isAppendOnly) {
+      const frag = document.createDocumentFragment();
+      for (let i = oldKeys.length; i < steps.length; i++) {
+        frag.appendChild(buildStepRow(steps[i]));
+      }
+      refs.stepsBox.appendChild(frag);
+      refs.stepKeys = newKeys;
+      if (isRunning && refs.stepsPinnedBottom && !refs.isPointerDownSteps) {
+        refs.suppressStepsScrollEvt = true;
+        refs.stepsBox.scrollTop = refs.stepsBox.scrollHeight;
+        refs.suppressStepsScrollEvt = false;
+        getScrollMem(taskId).stepsTop = refs.stepsBox.scrollTop;
+      }
+      return;
+    }
+
+    const wasInitial = oldKeys.length === 0;
+    const prevTop = !wasInitial ? refs.stepsBox.scrollTop : (getScrollMem(taskId).stepsTop || 0);
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < steps.length; i++) {
+      frag.appendChild(buildStepRow(steps[i]));
+    }
+    refs.stepsBox.textContent = "";
+    refs.stepsBox.appendChild(frag);
+    refs.stepKeys = newKeys;
+
+    if (wasInitial) {
+      const mem = scrollMemory.get(taskId);
+      if (mem && mem.stepsTop > 0) {
+        refs.suppressStepsScrollEvt = true;
+        refs.stepsBox.scrollTop = mem.stepsTop;
+        refs.suppressStepsScrollEvt = false;
+      } else if (isRunning && refs.stepsPinnedBottom) {
+        refs.suppressStepsScrollEvt = true;
+        refs.stepsBox.scrollTop = refs.stepsBox.scrollHeight;
+        refs.suppressStepsScrollEvt = false;
+      }
+    } else if (isRunning && refs.stepsPinnedBottom && !refs.isPointerDownSteps) {
+      refs.suppressStepsScrollEvt = true;
+      refs.stepsBox.scrollTop = refs.stepsBox.scrollHeight;
+      refs.suppressStepsScrollEvt = false;
+    } else if (prevTop > 0) {
+      refs.suppressStepsScrollEvt = true;
+      refs.stepsBox.scrollTop = prevTop;
+      refs.suppressStepsScrollEvt = false;
+    }
+  }
+
+  function updateTaskCard(refs, task) {
+    const isRunning = task.status === "running";
+    const isErr = task.status === "error" || task.status === "interrupted";
+    setClass(refs.card, "task-card" + (isRunning ? " is-running" : (isErr ? " is-error" : "")));
+
+    const km = kindMeta(task.kind);
+    setClass(refs.kindBadge, "badge " + km.cls);
+    setText(refs.kindBadge, task.group_label || km.label);
+
+    const dispModel = task.actual_model || task.requested_model || "auto";
+    setText(refs.modelBadge, task.fallback_from ? (task.fallback_from + " -> " + dispModel) : dispModel);
+
+    const gm = task.gear ? gearMeta(task.gear, task.pool_tag, task.escalated_from) : null;
+    if (gm) {
+      setClass(refs.modeBadge, "badge b-gear " + gm.cls);
+      setText(refs.modeBadge, gm.text);
+      setDisplay(refs.modeBadge, "inline-block");
+    } else if (task.permission_mode) {
+      setClass(refs.modeBadge, "badge b-perm");
+      setText(
+        refs.modeBadge,
+        task.permission_mode === "auto-review"
+          ? "自动审查"
+          : (task.permission_mode === "read-only" ? "只读沙盒" : task.permission_mode)
+      );
+      setDisplay(refs.modeBadge, "inline-block");
+    } else {
+      setDisplay(refs.modeBadge, "none");
+    }
+
+    if (task.corpus_snapshot_id) {
+      setText(refs.poolBadge, "池:" + task.corpus_snapshot_id.slice(-10));
+      setTitle(refs.poolBadge, "绑定冻结语料池: " + task.corpus_snapshot_id);
+      setDisplay(refs.poolBadge, "inline-block");
+    } else {
+      setDisplay(refs.poolBadge, "none");
+    }
+
+    const secStr = Number(task.elapsed_seconds || 0).toFixed(1) + "s";
+    if (isRunning) {
+      setClass(refs.statusTag, "status-tag st-running");
+      setDisplay(refs.pulseDot, "inline-block");
+      const txt = "运行中 · " + secStr;
+      if (refs.statusText.nodeValue !== txt) refs.statusText.nodeValue = txt;
+    } else if (isErr) {
+      setClass(refs.statusTag, "status-tag st-error");
+      setDisplay(refs.pulseDot, "none");
+      const txt = (task.status === "interrupted" ? "已中断 · " : "失败 · ") + secStr;
+      if (refs.statusText.nodeValue !== txt) refs.statusText.nodeValue = txt;
+    } else {
+      setClass(refs.statusTag, "status-tag st-done");
+      setDisplay(refs.pulseDot, "none");
+      const txt = "已完成 · " + secStr;
+      if (refs.statusText.nodeValue !== txt) refs.statusText.nodeValue = txt;
+    }
+
+    setText(refs.titleEl, task.title || "(无标题任务)");
+
+    if (task.workspace_dir) {
+      setText(refs.wsEl, "工作区: " + task.workspace_dir);
+      setDisplay(refs.wsEl, "block");
+    } else {
+      setDisplay(refs.wsEl, "none");
+    }
+
+    if (task.current_action && (isRunning || isErr)) {
+      setClass(refs.liveActionEl, "live-action" + (isRunning ? " running-bar" : ""));
+      setText(refs.liveActionEl, task.current_action);
+      setDisplay(refs.liveActionEl, "flex");
+    } else {
+      setDisplay(refs.liveActionEl, "none");
+    }
+
+    const steps = Array.isArray(task.steps) ? task.steps : [];
+    syncStepsBox(refs, steps, isRunning);
+
+    setText(refs.startText, "启动于 " + formatTime(task.started_at));
+
+    const kvt = task.kv_telemetry;
+    if (kvt && kvt.cache_reported && (kvt.prompt_cache_hit_tokens + kvt.prompt_cache_miss_tokens) > 0) {
+      const rNum = Number(kvt.cache_hit_ratio || 0);
+      setClass(
+        refs.kvTag,
+        "kv-pill " + (rNum >= 0.80 ? "kv-good" : (rNum < 0.50 && task.corpus_snapshot_id ? "kv-warn" : "kv-neutral"))
+      );
+      setText(refs.kvTag, "KV " + (rNum * 100).toFixed(1) + "% (" + formatTok(kvt.prompt_cache_hit_tokens) + ")");
+      setDisplay(refs.kvTag, "inline-flex");
+    } else {
+      setDisplay(refs.kvTag, "none");
+    }
+
+    setDisplay(refs.stripTag, (kvt && kvt.gateway_stripped_reasoning) ? "inline-flex" : "none");
+
+    if (task.usage && task.usage.total_tokens) {
+      const rTokVal =
+        (task.usage.completion_tokens_details && task.usage.completion_tokens_details.reasoning_tokens) ||
+        (kvt && kvt.reasoning_tokens) ||
+        0;
+      const rTok = rTokVal ? (" (思考 " + formatTok(rTokVal) + ")") : "";
+      setText(refs.usageSpan, formatTok(task.usage.total_tokens) + " tok" + rTok);
+      setDisplay(refs.usageSpan, "inline");
+    } else {
+      setDisplay(refs.usageSpan, "none");
+    }
+
+    const previewText = task.error || task.result_preview || "";
+    if (previewText) {
+      setDisplay(refs.detailsEl, "block");
+      setText(refs.summaryEl, task.error ? "查看异常详情" : "查看模型输出预览");
+
+      if (!refs.detailsInitialized) {
+        refs.detailsInitialized = true;
+        if (state.openDetailsIds.has(task.task_id)) {
+          refs.detailsEl.open = true;
+        } else if (isErr) {
+          refs.detailsEl.open = true;
+          refs.autoOpenedForError = true;
+          state.openDetailsIds.add(task.task_id);
+        }
+      } else if (isErr && !refs.autoOpenedForError) {
+        refs.detailsEl.open = true;
+        refs.autoOpenedForError = true;
+        state.openDetailsIds.add(task.task_id);
+      }
+
+      if (refs.lastPreviewText !== previewText) {
+        const prevPreTop = refs.previewPre.scrollTop || getScrollMem(task.task_id).previewTop || 0;
+        refs.previewPre.textContent = previewText;
+        refs.lastPreviewText = previewText;
+        if (prevPreTop > 0) {
+          refs.suppressPreviewScrollEvt = true;
+          refs.previewPre.scrollTop = prevPreTop;
+          refs.suppressPreviewScrollEvt = false;
+        }
+      }
+    } else {
+      setDisplay(refs.detailsEl, "none");
+      refs.lastPreviewText = "";
+    }
+  }
+
   function render() {
     const snap = state.snapshot;
     if (!snap) return;
@@ -572,62 +1189,174 @@ details.result-details summary {
     const rText = document.getElementById("router-text");
     const shortHost = (snap.base_url || "127.0.0.1:15721").replace(/^https?:\/\//, "").replace(/\/v1$/, "");
     if (snap.router_reachable) {
-      dot.className = "dot dot-ok";
-      rText.textContent = "路由在线 " + shortHost;
+      setClass(dot, "dot dot-ok");
+      setText(rText, "路由在线 " + shortHost);
     } else {
-      dot.className = "dot dot-err";
-      rText.textContent = "未连接 " + shortHost;
+      setClass(dot, "dot dot-err");
+      setText(rText, "未连接 " + shortHost);
     }
 
     const codexHint = document.getElementById("codex-default-hint");
-    codexHint.textContent = snap.codex_configured_model
-      ? ("Codex默认: " + snap.codex_configured_model)
-      : "";
+    setText(
+      codexHint,
+      snap.codex_configured_model ? ("Codex默认: " + snap.codex_configured_model) : ""
+    );
 
     const counts = snap.counts || { total: 0, running: 0, done: 0, error: 0 };
     const finishedCount = (counts.done || 0) + (counts.error || 0);
-    document.getElementById("f-all").textContent = "全部 (" + (counts.total || 0) + ")";
-    document.getElementById("f-running").textContent = "运行中 (" + (counts.running || 0) + ")";
-    document.getElementById("f-finished").textContent = "已结束 (" + finishedCount + ")";
+    setText(document.getElementById("f-all"), "全部 (" + (counts.total || 0) + ")");
+    setText(document.getElementById("f-running"), "运行中 (" + (counts.running || 0) + ")");
+    setText(document.getElementById("f-finished"), "已结束 (" + finishedCount + ")");
 
     document.querySelectorAll(".filter-btn").forEach(function(btn) {
-      btn.classList.toggle("active", btn.getAttribute("data-filter") === state.filter);
+      const shouldActive = btn.getAttribute("data-filter") === state.filter;
+      if (btn.classList.contains("active") !== shouldActive) {
+        btn.classList.toggle("active", shouldActive);
+      }
     });
+
+    // Render KV Cache Health, Off-Peak Billing Window & Layer-2 Frozen Corpus Pools (in-place when unchanged)
+    const pools = Array.isArray(snap.corpus_pools) ? snap.corpus_pools : [];
+    const hasV13Telemetry = Boolean(snap.billing_window || snap.kv_cache_summary || pools.length > 0);
+    const kvStrip = document.getElementById("kv-strip");
+    setDisplay(kvStrip, hasV13Telemetry ? "flex" : "none");
+
+    if (hasV13Telemetry) {
+      const bw = snap.billing_window || {};
+      const kvs = snap.kv_cache_summary || {};
+      const kvSig = JSON.stringify([bw.window, bw.is_offpeak, bw.minutes_until_offpeak, kvs]);
+      if (kvSig !== state.lastKvSig) {
+        state.lastKvSig = kvSig;
+        const kvRow = document.getElementById("kv-metrics-row");
+        kvRow.textContent = "";
+        if (snap.billing_window) {
+          const bwPill = document.createElement("span");
+          if (bw.is_offpeak) {
+            bwPill.className = "kv-pill kv-good";
+            bwPill.textContent = "闲时 5 折窗口";
+          } else {
+            bwPill.className = "kv-pill kv-warn";
+            bwPill.textContent = "高峰时段" + (bw.minutes_until_offpeak ? (" · 距闲时 " + bw.minutes_until_offpeak + "m") : "");
+          }
+          kvRow.appendChild(bwPill);
+        }
+
+        if (snap.kv_cache_summary) {
+          const hitPill = document.createElement("span");
+          if (kvs.overall_cache_hit_ratio !== null && kvs.overall_cache_hit_ratio !== undefined) {
+            const pct = (Number(kvs.overall_cache_hit_ratio) * 100).toFixed(1) + "%";
+            const ratioNum = Number(kvs.overall_cache_hit_ratio);
+            hitPill.className = "kv-pill " + (ratioNum >= 0.80 ? "kv-good" : (ratioNum < 0.50 ? "kv-warn" : ""));
+            hitPill.textContent =
+              "KV命中 " + pct + " (" +
+              formatTok(kvs.prompt_cache_hit_tokens) + "/" +
+              formatTok((kvs.prompt_cache_hit_tokens || 0) + (kvs.prompt_cache_miss_tokens || 0)) + ")";
+          } else {
+            hitPill.className = "kv-pill kv-neutral";
+            hitPill.textContent = "KV缓存: 待采样";
+          }
+          kvRow.appendChild(hitPill);
+
+          if (kvs.total_output_tokens > 0) {
+            const cotPill = document.createElement("span");
+            cotPill.className = "kv-pill kv-neutral";
+            cotPill.textContent = "思考 " + formatTok(kvs.total_reasoning_tokens) + " / 输出 " + formatTok(kvs.total_output_tokens);
+            kvRow.appendChild(cotPill);
+          }
+        }
+
+        const jitterEl = document.getElementById("jitter-alert");
+        if (kvs.relay_pool_jitter_warning) {
+          setDisplay(jitterEl, "block");
+          setText(
+            jitterEl,
+            "⚠ 缓存健康度告警：相同冻结前缀池的 KV 命中率跌破 50%。若当前经由第三方中转站，通常由上游多 API Key 号池轮询导致跨账号缓存隔离；长语料并发集群建议锁定单 Key 粘性渠道或直连官方 API。"
+          );
+        } else {
+          setDisplay(jitterEl, "none");
+        }
+      }
+
+      const poolRow = document.getElementById("pool-row");
+      if (pools.length > 0) {
+        setDisplay(poolRow, "flex");
+        const poolsSig = JSON.stringify(pools);
+        if (poolsSig !== state.lastPoolsSig) {
+          state.lastPoolsSig = poolsSig;
+          const poolChips = document.getElementById("pool-chips");
+          poolChips.textContent = "";
+          pools.forEach(function(p) {
+            const c = document.createElement("span");
+            const anchoredCount = Object.keys(p.prewarmed_gears || {}).length;
+            c.className = "chip " + (anchoredCount > 0 ? "chip-online" : "");
+            const dirtyTag = (p.dirty_override_files && p.dirty_override_files.length)
+              ? (" · 脏隔离" + p.dirty_override_files.length)
+              : "";
+            c.textContent =
+              "冻结池 " + p.corpus_snapshot_id +
+              " (~" + formatTok(p.estimated_prefix_tokens) + " tok" +
+              (anchoredCount > 0 ? " · 已预热" : "") + dirtyTag + ")";
+            poolChips.appendChild(c);
+          });
+        }
+      } else {
+        setDisplay(poolRow, "none");
+        state.lastPoolsSig = "";
+      }
+    }
 
     const probeBox = document.getElementById("probe-box");
     if (snap.channel_probe && Array.isArray(snap.channel_probe.probe_details)) {
-      probeBox.style.display = "flex";
-      const onlineList = snap.channel_probe.online_models || [];
-      document.getElementById("probe-title").textContent =
-        "在线可用通道 (" + onlineList.length + " / " + (snap.channel_probe.probe_details.length) + ")";
-      document.getElementById("probe-time").textContent =
-        snap.channel_probe.probed_at ? ("测活于 " + formatTime(snap.channel_probe.probed_at)) : "";
-      const chipsEl = document.getElementById("probe-chips");
-      chipsEl.textContent = "";
-      snap.channel_probe.probe_details.forEach(function(p) {
-        if (!p.available) return;
-        const c = document.createElement("span");
-        c.className = "chip chip-online";
-        c.textContent = p.id + " · " + p.latency_ms + "ms";
-        chipsEl.appendChild(c);
-      });
-      if (onlineList.length === 0) {
-        const c = document.createElement("span");
-        c.className = "chip chip-offline";
-        c.textContent = "当前无 200 OK 在线通道";
-        chipsEl.appendChild(c);
+      setDisplay(probeBox, "flex");
+      const probeSig = JSON.stringify(snap.channel_probe);
+      if (probeSig !== state.lastProbeSig) {
+        state.lastProbeSig = probeSig;
+        const onlineList = snap.channel_probe.online_models || [];
+        setText(
+          document.getElementById("probe-title"),
+          "在线可用通道 (" + onlineList.length + " / " + (snap.channel_probe.probe_details.length) + ")"
+        );
+        setText(
+          document.getElementById("probe-time"),
+          snap.channel_probe.probed_at ? ("测活于 " + formatTime(snap.channel_probe.probed_at)) : ""
+        );
+        const chipsEl = document.getElementById("probe-chips");
+        chipsEl.textContent = "";
+        snap.channel_probe.probe_details.forEach(function(p) {
+          if (!p.available) return;
+          const c = document.createElement("span");
+          c.className = "chip chip-online";
+          c.textContent = p.id + " · " + p.latency_ms + "ms";
+          chipsEl.appendChild(c);
+        });
+        if (onlineList.length === 0) {
+          const c = document.createElement("span");
+          c.className = "chip chip-offline";
+          c.textContent = "当前无 200 OK 在线通道";
+          chipsEl.appendChild(c);
+        }
       }
     } else {
-      probeBox.style.display = "none";
+      setDisplay(probeBox, "none");
+      state.lastProbeSig = "";
     }
 
-    document.querySelectorAll("details.result-details[data-task-id]").forEach(function(det) {
-      const tid = det.getAttribute("data-task-id");
-      if (det.open) state.openDetailsIds.add(tid);
-      else state.openDetailsIds.delete(tid);
+    const allTasks = Array.isArray(snap.tasks) ? snap.tasks : [];
+    const allIds = new Set();
+    for (let i = 0; i < allTasks.length; i++) {
+      if (allTasks[i] && allTasks[i].task_id) {
+        allIds.add(allTasks[i].task_id);
+      }
+    }
+    // Prune evicted tasks from memory caches
+    cardRegistry.forEach(function(_val, tid) {
+      if (!allIds.has(tid)) {
+        cardRegistry.delete(tid);
+        scrollMemory.delete(tid);
+        state.openDetailsIds.delete(tid);
+      }
     });
 
-    const allTasks = Array.isArray(snap.tasks) ? snap.tasks : [];
     const visibleTasks = allTasks.filter(function(t) {
       if (state.filter === "running") return t.status === "running";
       if (state.filter === "finished") return t.status !== "running";
@@ -635,170 +1364,81 @@ details.result-details summary {
     });
 
     const container = document.getElementById("tasks-container");
-    container.textContent = "";
 
     if (visibleTasks.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "empty-box";
-      const t = document.createElement("p");
-      t.className = "empty-title";
-      t.textContent = state.filter === "running" ? "当前没有正在运行的外部模型或子代理" : "暂无模型调用记录";
-      const sub = document.createElement("div");
-      sub.textContent = "在对话中调用 ccswitch_chat、多模型会诊、自主代码翻阅或 Codex 托管时，这里会实时滚动显示每个模型的进度与动作流。";
-      empty.appendChild(t);
-      empty.appendChild(sub);
-      container.appendChild(empty);
+      Array.from(container.children).forEach(function(child) {
+        if (child === emptyBoxEl) return;
+        const tid = child.getAttribute && child.getAttribute("data-task-id");
+        if (tid && cardRegistry.has(tid)) {
+          snapshotCardScroll(cardRegistry.get(tid), tid);
+        }
+        container.removeChild(child);
+      });
+      if (!emptyBoxEl) {
+        emptyBoxEl = document.createElement("div");
+        emptyBoxEl.className = "empty-box";
+        const t = document.createElement("p");
+        t.className = "empty-title";
+        const sub = document.createElement("div");
+        sub.textContent = "在对话中调用 ccswitch_chat、多模型会诊、自主代码翻阅或 Codex 托管时，这里会实时滚动显示每个模型的进度与动作流。";
+        emptyBoxEl.appendChild(t);
+        emptyBoxEl.appendChild(sub);
+      }
+      setText(
+        emptyBoxEl.firstChild,
+        state.filter === "running" ? "当前没有正在运行的外部模型或子代理" : "暂无模型调用记录"
+      );
+      if (emptyBoxEl.parentNode !== container) {
+        container.appendChild(emptyBoxEl);
+      }
       reportSize();
       return;
     }
 
-    visibleTasks.forEach(function(task) {
-      const card = document.createElement("div");
-      const isRunning = task.status === "running";
-      const isErr = task.status === "error" || task.status === "interrupted";
-      card.className = "task-card" + (isRunning ? " is-running" : (isErr ? " is-error" : ""));
+    if (emptyBoxEl && emptyBoxEl.parentNode === container) {
+      container.removeChild(emptyBoxEl);
+    }
 
-      const top = document.createElement("div");
-      top.className = "card-top";
+    const visibleIds = new Set();
+    for (let i = 0; i < visibleTasks.length; i++) {
+      visibleIds.add(visibleTasks[i].task_id);
+    }
 
-      const badges = document.createElement("div");
-      badges.className = "badges";
-
-      const km = kindMeta(task.kind);
-      const kindBadge = document.createElement("span");
-      kindBadge.className = "badge " + km.cls;
-      kindBadge.textContent = task.group_label || km.label;
-      badges.appendChild(kindBadge);
-
-      const modelBadge = document.createElement("span");
-      modelBadge.className = "badge b-model";
-      const dispModel = task.actual_model || task.requested_model || "auto";
-      modelBadge.textContent = task.fallback_from
-        ? (task.fallback_from + " -> " + dispModel)
-        : dispModel;
-      badges.appendChild(modelBadge);
-
-      if (task.permission_mode) {
-        const permBadge = document.createElement("span");
-        permBadge.className = "badge b-perm";
-        permBadge.textContent = task.permission_mode === "auto-review"
-          ? "自动审查"
-          : (task.permission_mode === "read-only" ? "只读沙盒" : task.permission_mode);
-        badges.appendChild(permBadge);
-      }
-      top.appendChild(badges);
-
-      const st = document.createElement("span");
-      const secStr = Number(task.elapsed_seconds || 0).toFixed(1) + "s";
-      if (isRunning) {
-        st.className = "status-tag st-running";
-        const pDot = document.createElement("span");
-        pDot.className = "dot dot-pulse";
-        st.appendChild(pDot);
-        st.appendChild(document.createTextNode("运行中 · " + secStr));
-      } else if (isErr) {
-        st.className = "status-tag st-error";
-        st.textContent = (task.status === "interrupted" ? "已中断 · " : "失败 · ") + secStr;
-      } else {
-        st.className = "status-tag st-done";
-        st.textContent = "已完成 · " + secStr;
-      }
-      top.appendChild(st);
-      card.appendChild(top);
-
-      const titleEl = document.createElement("p");
-      titleEl.className = "task-title";
-      titleEl.textContent = task.title || "(无标题任务)";
-      card.appendChild(titleEl);
-
-      if (task.workspace_dir) {
-        const wsEl = document.createElement("div");
-        wsEl.className = "task-ws";
-        wsEl.textContent = "工作区: " + task.workspace_dir;
-        card.appendChild(wsEl);
-      }
-
-      if (task.current_action && (isRunning || isErr)) {
-        const act = document.createElement("div");
-        act.className = "live-action" + (isRunning ? " running-bar" : "");
-        act.textContent = task.current_action;
-        card.appendChild(act);
-      }
-
-      const steps = Array.isArray(task.steps) ? task.steps : [];
-      if (steps.length > 0) {
-        const sBox = document.createElement("div");
-        sBox.className = "steps-box";
-        steps.forEach(function(step) {
-          const sRow = document.createElement("div");
-          sRow.className = "step-row";
-
-          const sLeft = document.createElement("div");
-          sLeft.className = "step-left";
-
-          const tSpan = document.createElement("span");
-          tSpan.className = "step-time";
-          tSpan.textContent = "+" + Number(step.rel_s || 0).toFixed(1) + "s";
-          sLeft.appendChild(tSpan);
-
-          const lSpan = document.createElement("span");
-          lSpan.className = "step-label";
-          lSpan.textContent = step.label || "";
-          sLeft.appendChild(lSpan);
-          sRow.appendChild(sLeft);
-
-          if (step.file_uri) {
-            const openBtn = document.createElement("button");
-            openBtn.type = "button";
-            openBtn.className = "open-file-link";
-            openBtn.textContent = "打开文件";
-            openBtn.addEventListener("click", function() {
-              openFileInSidePane(step.file_uri);
-            });
-            sRow.appendChild(openBtn);
-          }
-          sBox.appendChild(sRow);
-        });
-        card.appendChild(sBox);
-      }
-
-      const foot = document.createElement("div");
-      foot.className = "meta-foot";
-      const startText = document.createElement("span");
-      startText.textContent = "启动于 " + formatTime(task.started_at);
-      foot.appendChild(startText);
-
-      if (task.usage && task.usage.total_tokens) {
-        const uSpan = document.createElement("span");
-        const rTok = (task.usage.completion_tokens_details && task.usage.completion_tokens_details.reasoning_tokens)
-          ? (" (含思考 " + task.usage.completion_tokens_details.reasoning_tokens + ")")
-          : "";
-        uSpan.textContent = task.usage.total_tokens + " tokens" + rTok;
-        foot.appendChild(uSpan);
-      }
-      card.appendChild(foot);
-
-      const previewText = task.error || task.result_preview;
-      if (previewText) {
-        const det = document.createElement("details");
-        det.className = "result-details";
-        det.setAttribute("data-task-id", task.task_id);
-        if (state.openDetailsIds.has(task.task_id) || isErr) {
-          det.open = true;
+    // Remove only cards no longer in visibleTasks (without touching remaining cards!)
+    Array.from(container.children).forEach(function(child) {
+      const tid = child.getAttribute && child.getAttribute("data-task-id");
+      if (!tid || !visibleIds.has(tid)) {
+        if (tid && cardRegistry.has(tid)) {
+          snapshotCardScroll(cardRegistry.get(tid), tid);
         }
-        const sum = document.createElement("summary");
-        sum.textContent = task.error ? "查看异常详情" : "查看模型输出预览";
-        det.appendChild(sum);
-
-        const pre = document.createElement("pre");
-        pre.className = "preview-pre";
-        pre.textContent = previewText;
-        det.appendChild(pre);
-        card.appendChild(det);
+        container.removeChild(child);
       }
-
-      container.appendChild(card);
     });
+
+    // Reconcile visible cards in-place: attach before updating so layout/scrollHeight are live
+    for (let i = 0; i < visibleTasks.length; i++) {
+      const task = visibleTasks[i];
+      const tid = task.task_id;
+      const isRunning = task.status === "running";
+      let refs = cardRegistry.get(tid);
+      const wasMounted = Boolean(refs && refs.card.parentNode === container);
+      if (!refs) {
+        refs = createTaskCard(tid, isRunning);
+        cardRegistry.set(tid, refs);
+      }
+      const currentAtPos = container.children[i] || null;
+      const movedOrMounted = currentAtPos !== refs.card;
+      if (movedOrMounted) {
+        if (wasMounted) {
+          snapshotCardScroll(refs, tid);
+        }
+        container.insertBefore(refs.card, currentAtPos);
+      }
+      updateTaskCard(refs, task);
+      if (movedOrMounted || !wasMounted) {
+        restoreCardScroll(refs, tid, isRunning);
+      }
+    }
 
     reportSize();
   }
@@ -838,6 +1478,10 @@ details.result-details summary {
   document.getElementById("clear-btn").addEventListener("click", function() {
     state.openDetailsIds.clear();
     callMonitorState("clear_finished");
+  });
+
+  document.getElementById("clear-pools-btn").addEventListener("click", function() {
+    callMonitorState("clear_corpus_pools");
   });
 
   document.getElementById("probe-btn").addEventListener("click", async function() {
@@ -896,7 +1540,7 @@ details.result-details summary {
 
   sendRequest("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "ccswitch-monitor", version: "1.2.0" },
+    appInfo: { name: "ccswitch-monitor", version: "1.3.0" },
     appCapabilities: {},
   }).then(function(res) {
     if (res && res.hostContext) applyHostContext(res.hostContext);

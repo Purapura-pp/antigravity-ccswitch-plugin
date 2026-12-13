@@ -1,22 +1,35 @@
-# Antigravity CC Switch Router Plugin
+# Antigravity CC Switch Router Plugin (`v1.3.0`)
 
-零第三方依赖（纯 Python 标准库）的 **Google Antigravity** 插件：将本机 **[CC Switch](https://github.com/farion1231/cc-switch) 本地路由**（默认 `http://127.0.0.1:15721/v1`）与 **OpenAI Codex CLI 工具链**封装为原生 MCP 工具集，并内置 **右侧边栏实时监控台（MCP App）** 实时追踪每个外部模型与子代理的执行进度。
+零第三方依赖（纯 Python 标准库）的 **Google Antigravity** 插件：将本机 **[CC Switch](https://github.com/farion1231/cc-switch) 本地路由**（默认 `http://127.0.0.1:15721/v1`）与 **OpenAI Codex CLI 工具链**封装为原生 MCP 工具集，针对 **`DeepSeek-V4.1-Flash`（`deepseek-flash`）** 内置**四层冻结前缀缓存池、`G0~G3` 离散推理变速箱与主从子代理工单执行器**，并配备 **右侧边栏实时监控台（MCP App）** 实时追踪 KV 缓存健康度与子代理动作流。
 
 ---
 
 ## 核心特性
 
-- **零依赖开箱即用**：服务端完全基于 Python 3 标准库实现多线程 MCP Stdio 协议，无需安装任何 `pip` 或 `npm` 依赖；前端面板为离线单文件 HTML，自动适配 Antigravity 亮/暗主题。
+- **零依赖开箱即用**：服务端完全基于 Python 3 标准库实现多线程 MCP Stdio 协议，无需任何 `pip` 或 `npm` 依赖；前端面板为离线单文件 HTML，自动适配 Antigravity 亮/暗主题。
+- **`DeepSeek-V4.1-Flash` 四层前缀冻结栈与 `Anchor-Then-Burst` 预热栅栏（`v1.3.0` 新增）**：
+  - **`Index 0` 物理冻结 + 权限后置**：全量工具表按 Canonical JSON 字典序固化在 `Layer 0`（`FROZEN_TOOLS_HASH` 恒定不变），具体子工单权限通过本地执行器 `tool_allowlist` 硬拦截，杜绝动态删改 `tools` 引发的 KV 缓存雪崩；
+  - **冷热度分层与 Git 脏文件无损隔离**：`Layer 2` 按 `TIER_0_COLD`（文档/手册/头文件/配置）$\rightarrow$ `TIER_1_WARM`（干净源码）分层字典序排列并对齐 64-Token 块边界；正在修改的 Git 脏文件在 `Layer 2` 自动保留 `git show HEAD:<path>` 干净基线，将工作区实时改动摘入 `Layer 3` `[LIVE_WORKING_TREE_OVERRIDES]`，**边改代码边测也能锁住 95%+ 基线 KV 缓存**；
+  - **原生视觉分辨率护栏**：纯标准库解析静态参考图宽高，自动校验 V4.1 ViT 特征下限（`min_pixels = 295,936`，约 `544×544`）；
+  - **两阶段并发预热栅栏（`Anchor-Then-Burst`）**：多工单并发扇出前自动先发 1 条 `max_tokens=1` 预热锚点请求落盘，避免冷语料并发踩踏。
+- **`G0~G3` 离散推理变速箱与多步 `4.08x` 缓存保卫方程（`v1.3.0` 新增）**：
+  - 内置多步生命周期临界判定 $L_{\text{prefix}} > 4.0816 \times \mathbb{E}[K] \times \Delta T_{\text{cot, step}}$，长前缀共享池自动锁死在 `G2` 防止改档击穿 50 倍价差缓存；
+  - 双协议方言适配（`wire_dialect="openai_compat"` 字符串枚举 vs `"vllm_native"` 连续整数 `25/75/100`）+ 严格网关参数自动降级重试；
+  - **无损 `tool` 尾部督导 & 显式阶段切换 GC**：倒数 2 步收敛提示直接追加在 `role="tool"` 返回末尾（避免中段 `role="system"` 误触发 `encoding.py` 的 `drop_thinking` 清空前序推理草稿）；跨阶段独立验证时才显式注入中段 `system` 锚点回收思考链；
+  - **连续报错状态机熔断升档**：同一工具报错连续出现 2 次立即熔断，自动从 `Layer 2` 干净锚点升档至 `G3` 重试，并剥离冗余中间日志仅向主控回传紧凑结构化 `Result Envelope`。
 - **侧边栏实时监控台（`CC Switch 监控台` MCP App）**：
-  - 支持从右侧辅助面板 `Plugins > CC Switch 监控台`、顶栏搜索框或左侧全局栏一键打开；
-  - 每 1.2 秒无阻塞并发刷新，实时展示所有正在运行与已结束的模型卡片、耗时计时、Token 用量（含思考链 `reasoning_tokens`）以及 `503` 自动渠道回退轨迹；
-  - **实时动作流 & 一键看源码**：实时滚动展示自主翻阅代理正在浏览的目录、搜索关键词、读取的文件行号范围（点击卡片步骤旁的 **「打开文件」** 可直接在侧边栏新标签页打开对应源码文件），以及 `codex exec` 实时执行的命令流。
-- **上游渠道并发测活与 `503` 自动故障回退**：
-  - 一键并发探测中转站各模型通道是否在线（`HTTP 200` vs `HTTP 503 No available channel`）；
-  - 未显式锁定模型且默认模型通道返回 `503` 时，自动切换至在线高优通道。
-- **分级安全沙盒与 Codex「自动审查」集成**：
-  - `ccswitch_explore_codebase`：物理级只读工作区沙盒（防 `../` 越界 + 自动屏蔽 `.env` / 私钥 / 凭证文件）；
-  - `ccswitch_codex_exec`：自动发现 PATH 或 Windows Store / macOS 桌面版内置 `codex` 可执行程序，默认采用 `permission_mode="auto-review"`（即 `--approve-for-me` 自动审查 + `workspace-write` 沙盒），绝不开启无沙盒裸奔参数。
+  - 实时展示 **DeepSeek UTC 闲时 5 折 / 高峰计费窗口**、全局与单卡 **KV 缓存命中率**（`<50%` 自动触发中转号池轮询告警）、`G0~G3` 档位与升档徽章、网关剥离思考链兼容标记，以及一键在侧边栏打开子代理正在读取的源码文件。
+
+---
+
+## `G0 ~ G3` 离散档位路由表
+
+| 档位 | 模式与思考预算 | 采样与配额护栏 | 缓存池策略 | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`G0`** | `thinking=disabled` (`none`) | `temp=1.0, top_p=1.0, max=16K` | 独立无推理直出池 | 日志清洗、JSON 结构转换、纯格式抽取 |
+| **`G1`** | `thinking=enabled`, `low` (`25`) | `temp=1.0, top_p=0.95, max=64K` | 仅限短前缀（$\le 4.08\times$ 阈值） | 单文件小补丁、简单核对、短上下文快问快答 |
+| **`G2`** | `thinking=enabled`, `high` (`75`) | `temp=1.0, top_p=0.95, max=64K` | **长前缀共享语料默认锁死档** | 仓库级代码追踪、跨文件审查、多轮 ReAct 分析 |
+| **`G3`** | `thinking=enabled`, `max` (`100`) | `temp=1.0, top_p=0.95, max=128K` | 疑难根因与熔断升档池 | 并发竞态/死锁定位、复杂状态机推导、`G2` 熔断接管 |
 
 ---
 
@@ -25,19 +38,17 @@
 | 工具名称 | 功能说明 |
 | :--- | :--- |
 | `ccswitch_open_monitor` | 在右侧辅助边栏打开或刷新 **「CC Switch 监控台」** 实时面板 |
+| `ccswitch_corpus_snapshot` | 构建/预热/管理 `Layer 2` 冷热度分层冻结语料快照（支持 Git 脏文件自动隔离与 ViT 像素审计） |
+| `ccswitch_dispatch_subagent` | **主从子代理工单执行器**：支持单工单或 `Anchor-Then-Burst` 并发工单簇、`tool_allowlist`、`G0~G3` 变速与精简信封回包 |
 | `ccswitch_list_models` | 获取 CC Switch 暴露的模型列表；传 `check_availability=true` 可并发测活在线通道 |
-| `ccswitch_chat` | 单轮顾问问答 / 代码审查（支持 `file_paths` 直接挂载本地文件，免明文粘贴 API Key） |
-| `ccswitch_panel` | 并发请求 2～5 个不同模型进行多模型会诊与方案对比（监控台独立显示每张模型卡片） |
-| `ccswitch_explore_codebase` | **只读自主代码翻阅代理**：赋予外部模型 `list_directory` / `search_code` / `read_file` 只读工具循环自主探索项目 |
+| `ccswitch_chat` | 单轮顾问问答（支持 `gear`、`corpus_snapshot_id`、`file_paths` 与 KV 遥测） |
+| `ccswitch_panel` | 并发请求 2～5 个模型进行多模型会诊（绑定 `corpus_snapshot_id` 时自动先执行预热栅栏） |
+| `ccswitch_explore_codebase` | **只读自主代码翻阅代理**（已升级搭载 `G0~G3` 变速箱与无损 `tool` 尾部收敛督导） |
 | `ccswitch_codex_exec` | **Codex 工具链托管**：调用本机 `codex exec`（支持 `auto-review` / `read-only` / `workspace-write`） |
 
 ---
 
-## 安装方法
-
-前置条件：
-1. 本机已安装 **Python 3.9+**；
-2. 已安装并开启 **CC Switch -> 本地路由**（默认监听 `127.0.0.1:15721`）。
+## 安装与更新方法
 
 ### Windows (PowerShell)
 
@@ -56,17 +67,7 @@ chmod +x install.sh
 ./install.sh
 ```
 
-或者直接将本仓库克隆至 Antigravity 全局插件目录 `~/.gemini/config/plugins/ccswitch`。安装或更新后，可在 Antigravity 右上角 `...` -> **MCP Servers** 中重启 `ccswitch` 立即生效。
-
----
-
-## 自定义端口
-
-如果你在 CC Switch「本地路由」中修改了监听端口（非 `15721`），修改 `~/.gemini/config/plugins/ccswitch/mcp_config.json` 中的环境变量 `CCSWITCH_BASE_URL` 即可：
-
-```json
-"CCSWITCH_BASE_URL": "http://127.0.0.1:<你的端口>/v1"
-```
+安装或更新后，可在 Antigravity 右上角 `...` -> **MCP Servers** 中重启 `ccswitch` 立即加载最新工具。
 
 ---
 

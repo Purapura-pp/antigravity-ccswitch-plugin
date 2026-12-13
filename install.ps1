@@ -21,23 +21,25 @@ foreach ($item in @("plugin.json", "README.md", "LICENSE", "assets", "server", "
 }
 
 $ServerScript = Join-Path $TargetDir "server\ccswitch_mcp.py"
+$EnvDict = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::Ordinal)
+$EnvDict["PYTHONUTF8"]        = "1"
+$EnvDict["PYTHONIOENCODING"]  = "utf-8"
+$EnvDict["CCSWITCH_BASE_URL"] = "http://127.0.0.1:15721/v1"
+$EnvDict["NO_PROXY"]          = "127.0.0.1,localhost"
+$EnvDict["no_proxy"]          = "127.0.0.1,localhost"
+
 $McpConfig = @{
     mcpServers = @{
         ccswitch = @{
             command = $PythonExe
             args    = @($ServerScript)
-            env     = @{
-                PYTHONUTF8        = "1"
-                PYTHONIOENCODING  = "utf-8"
-                CCSWITCH_BASE_URL = "http://127.0.0.1:15721/v1"
-                NO_PROXY          = "127.0.0.1,localhost"
-                no_proxy          = "127.0.0.1,localhost"
-            }
+            env     = $EnvDict
         }
     }
 }
 $McpJsonPath = Join-Path $TargetDir "mcp_config.json"
-$McpConfig | ConvertTo-Json -Depth 6 | Set-Content -Path $McpJsonPath -Encoding UTF8
+$JsonContent = $McpConfig | ConvertTo-Json -Depth 6
+[System.IO.File]::WriteAllText($McpJsonPath, $JsonContent + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "Installed CC Switch Router plugin to: $TargetDir" -ForegroundColor Green
 Write-Host "Using Python interpreter: $PythonExe"
