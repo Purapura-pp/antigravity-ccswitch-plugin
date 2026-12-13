@@ -1,0 +1,911 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>CC Switch 监控台</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: var(--color-background-primary, #13161c);
+  --surface: var(--color-background-secondary, #1c2029);
+  --surface-alt: var(--color-background-tertiary, #252b37);
+  --fg: var(--color-text-primary, #e6edf3);
+  --muted: var(--color-text-secondary, #8b949e);
+  --border: var(--color-border-primary, rgba(148, 163, 184, 0.22));
+  --accent: var(--color-ring-info, #38bdf8);
+  --accent-bg: rgba(56, 189, 248, 0.14);
+  --ok: #34d399;
+  --ok-bg: rgba(52, 211, 153, 0.15);
+  --warn: #fbbf24;
+  --warn-bg: rgba(251, 191, 36, 0.15);
+  --err: #f87171;
+  --err-bg: rgba(248, 113, 113, 0.15);
+  --purple: #a78bfa;
+  --purple-bg: rgba(167, 139, 250, 0.15);
+  --font: var(--font-sans, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+html[data-theme="light"] {
+  --bg: var(--color-background-primary, #ffffff);
+  --surface: var(--color-background-secondary, #f6f8fa);
+  --surface-alt: var(--color-background-tertiary, #eaeef2);
+  --fg: var(--color-text-primary, #1f2328);
+  --muted: var(--color-text-secondary, #59636e);
+  --border: var(--color-border-primary, #d0d7de);
+  --accent: #0284c7;
+  --accent-bg: rgba(2, 132, 199, 0.10);
+  --ok: #059669;
+  --ok-bg: rgba(5, 150, 105, 0.11);
+  --warn: #b45309;
+  --warn-bg: rgba(180, 83, 9, 0.11);
+  --err: #dc2626;
+  --err-bg: rgba(220, 38, 38, 0.10);
+  --purple: #6d28d9;
+  --purple-bg: rgba(109, 40, 217, 0.10);
+}
+@media (prefers-color-scheme: light) {
+  html:not([data-theme="dark"]) {
+    --bg: var(--color-background-primary, #ffffff);
+    --surface: var(--color-background-secondary, #f6f8fa);
+    --surface-alt: var(--color-background-tertiary, #eaeef2);
+    --fg: var(--color-text-primary, #1f2328);
+    --muted: var(--color-text-secondary, #59636e);
+    --border: var(--color-border-primary, #d0d7de);
+    --accent: #0284c7;
+    --accent-bg: rgba(2, 132, 199, 0.10);
+    --ok: #059669;
+    --ok-bg: rgba(5, 150, 105, 0.11);
+    --warn: #b45309;
+    --warn-bg: rgba(180, 83, 9, 0.11);
+    --err: #dc2626;
+    --err-bg: rgba(220, 38, 38, 0.10);
+    --purple: #6d28d9;
+    --purple-bg: rgba(109, 40, 217, 0.10);
+  }
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.app {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: var(--bg);
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.brand-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  margin: 0;
+  white-space: nowrap;
+}
+.router-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-family: var(--mono);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.dot-ok { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+.dot-err { background: var(--err); }
+.dot-pulse {
+  background: var(--accent);
+  animation: pulse 1.2s infinite ease-in-out;
+}
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.82); }
+}
+.controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.filters {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.filter-btn, .action-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: 11.5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.filter-btn:hover, .action-btn:hover:not(:disabled) {
+  background: var(--surface-alt);
+}
+.filter-btn.active {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.action-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.probe-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.probe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.chip {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+}
+.chip-online {
+  background: var(--ok-bg);
+  color: var(--ok);
+  border-color: rgba(52, 211, 153, 0.35);
+}
+.chip-offline {
+  background: transparent;
+  color: var(--muted);
+  opacity: 0.75;
+}
+.empty-box {
+  padding: 24px 14px;
+  text-align: center;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  background: var(--surface);
+  color: var(--muted);
+}
+.empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+  margin: 0 0 4px 0;
+}
+.task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.task-card {
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color 0.15s ease;
+}
+.task-card.is-running {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-bg);
+}
+.task-card.is-error {
+  border-color: rgba(248, 113, 113, 0.45);
+}
+.card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1.5px 6.5px;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+.b-explore { background: var(--accent-bg); color: var(--accent); }
+.b-codex { background: var(--purple-bg); color: var(--purple); }
+.b-panel { background: var(--warn-bg); color: var(--warn); }
+.b-chat { background: var(--surface-alt); color: var(--fg); }
+.b-model {
+  font-family: var(--mono);
+  font-weight: 600;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--fg);
+}
+.b-perm {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  background: var(--surface-alt);
+  color: var(--muted);
+}
+.status-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+.st-running { background: var(--accent-bg); color: var(--accent); }
+.st-done { background: var(--ok-bg); color: var(--ok); }
+.st-error { background: var(--err-bg); color: var(--err); }
+.task-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+  word-break: break-word;
+  margin: 0;
+}
+.task-ws {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
+}
+.live-action {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--fg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.live-action.running-bar {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: var(--accent-bg);
+}
+.steps-box {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-left: 8px;
+  border-left: 2px solid var(--border);
+  max-height: 190px;
+  overflow-y: auto;
+}
+.step-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+}
+.step-left {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.step-time {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.step-label {
+  color: var(--fg);
+  word-break: break-word;
+}
+.open-file-link {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--accent);
+  font-size: 10.5px;
+  padding: 0 5px;
+  height: 18px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.open-file-link:hover {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+}
+.meta-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--mono);
+  flex-wrap: wrap;
+}
+details.result-details {
+  border-top: 1px solid var(--border);
+  padding-top: 5px;
+}
+details.result-details summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--muted);
+  user-select: none;
+}
+.preview-pre {
+  margin: 6px 0 0 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+  color: var(--fg);
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="head-row">
+      <div class="brand">
+        <h1 class="brand-title">CC Switch 监控台</h1>
+        <span class="router-badge" id="router-pill">
+          <span class="dot dot-ok" id="router-dot"></span>
+          <span id="router-text">127.0.0.1:15721</span>
+        </span>
+      </div>
+      <div class="actions">
+        <button type="button" class="action-btn" id="probe-btn" title="并发测活上游所有模型通道">测活渠道</button>
+        <button type="button" class="action-btn" id="poll-btn" title="切换每秒实时自动刷新">自动刷新: 开</button>
+        <button type="button" class="action-btn" id="clear-btn" title="清空已结束的历史记录">清理历史</button>
+      </div>
+    </div>
+    <div class="controls-row">
+      <div class="filters" id="filter-bar">
+        <button type="button" class="filter-btn active" data-filter="all" id="f-all">全部 (0)</button>
+        <button type="button" class="filter-btn" data-filter="running" id="f-running">运行中 (0)</button>
+        <button type="button" class="filter-btn" data-filter="finished" id="f-finished">已完成 (0)</button>
+      </div>
+      <span id="codex-default-hint" style="font-size:11px;color:var(--muted);font-family:var(--mono)"></span>
+    </div>
+  </div>
+
+  <div class="probe-box" id="probe-box" style="display:none">
+    <div class="probe-head">
+      <span id="probe-title">上游渠道健康状态</span>
+      <span id="probe-time"></span>
+    </div>
+    <div class="chip-list" id="probe-chips"></div>
+  </div>
+
+  <div id="tasks-container" class="task-list"></div>
+</div>
+
+<script>
+(function() {
+  "use strict";
+
+  const state = {
+    filter: "all",
+    autoPoll: true,
+    probing: false,
+    pollInFlight: false,
+    snapshot: null,
+    openDetailsIds: new Set(),
+  };
+
+  let nextRpcId = 1;
+  const pendingRpc = new Map();
+
+  function postToHost(msg) {
+    try {
+      window.parent.postMessage(msg, "*");
+    } catch (_e) {}
+  }
+
+  function sendNotification(method, params) {
+    postToHost({ jsonrpc: "2.0", method: method, params: params || {} });
+  }
+
+  function sendRequest(method, params) {
+    const id = nextRpcId++;
+    return new Promise(function(resolve, reject) {
+      const timer = setTimeout(function() {
+        if (pendingRpc.has(id)) {
+          pendingRpc.delete(id);
+          reject(new Error("RPC timeout: " + method));
+        }
+      }, 35000);
+      pendingRpc.set(id, {
+        resolve: function(val) { clearTimeout(timer); resolve(val); },
+        reject: function(err) { clearTimeout(timer); reject(err); },
+      });
+      postToHost({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
+    });
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    if (ctx.theme === "light" || ctx.theme === "dark") {
+      document.documentElement.setAttribute("data-theme", ctx.theme);
+    }
+    if (ctx.styles && ctx.styles.variables && typeof ctx.styles.variables === "object") {
+      const rootStyle = document.documentElement.style;
+      Object.keys(ctx.styles.variables).forEach(function(k) {
+        const v = ctx.styles.variables[k];
+        if (typeof k === "string" && k.startsWith("--") && typeof v === "string") {
+          rootStyle.setProperty(k, v);
+        }
+      });
+    }
+  }
+
+  function reportSize() {
+    const h = Math.max(240, Math.ceil(document.body.scrollHeight || 300));
+    const w = Math.max(320, Math.ceil(document.documentElement.clientWidth || 420));
+    sendNotification("ui/notifications/size-changed", { width: w, height: h });
+  }
+
+  function parseToolPayload(resultObj) {
+    if (!resultObj || typeof resultObj !== "object") return null;
+    if (resultObj.structuredContent && typeof resultObj.structuredContent === "object") {
+      return resultObj.structuredContent;
+    }
+    if (Array.isArray(resultObj.content)) {
+      for (let i = 0; i < resultObj.content.length; i++) {
+        const item = resultObj.content[i];
+        if (item && item.type === "text" && typeof item.text === "string") {
+          try {
+            return JSON.parse(item.text);
+          } catch (_e) {}
+        }
+      }
+    }
+    return null;
+  }
+
+  function kindMeta(kind) {
+    if (kind === "explore") return { label: "自主翻阅代理", cls: "b-explore" };
+    if (kind === "codex") return { label: "Codex 工具链", cls: "b-codex" };
+    if (kind === "panel") return { label: "多模型会诊", cls: "b-panel" };
+    return { label: "模型顾问", cls: "b-chat" };
+  }
+
+  function formatTime(unixSec) {
+    if (!unixSec) return "";
+    const d = new Date(unixSec * 1000);
+    return d.toLocaleTimeString("zh-CN", { hour12: false });
+  }
+
+  function openFileInSidePane(fileUri) {
+    if (!fileUri) return;
+    sendRequest("com.google.antigravity/toggle-aux-pane", {
+      tabType: "fileView",
+      uri: fileUri,
+    }).catch(function() {});
+  }
+
+  function render() {
+    const snap = state.snapshot;
+    if (!snap) return;
+
+    const dot = document.getElementById("router-dot");
+    const rText = document.getElementById("router-text");
+    const shortHost = (snap.base_url || "127.0.0.1:15721").replace(/^https?:\/\//, "").replace(/\/v1$/, "");
+    if (snap.router_reachable) {
+      dot.className = "dot dot-ok";
+      rText.textContent = "路由在线 " + shortHost;
+    } else {
+      dot.className = "dot dot-err";
+      rText.textContent = "未连接 " + shortHost;
+    }
+
+    const codexHint = document.getElementById("codex-default-hint");
+    codexHint.textContent = snap.codex_configured_model
+      ? ("Codex默认: " + snap.codex_configured_model)
+      : "";
+
+    const counts = snap.counts || { total: 0, running: 0, done: 0, error: 0 };
+    const finishedCount = (counts.done || 0) + (counts.error || 0);
+    document.getElementById("f-all").textContent = "全部 (" + (counts.total || 0) + ")";
+    document.getElementById("f-running").textContent = "运行中 (" + (counts.running || 0) + ")";
+    document.getElementById("f-finished").textContent = "已结束 (" + finishedCount + ")";
+
+    document.querySelectorAll(".filter-btn").forEach(function(btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-filter") === state.filter);
+    });
+
+    const probeBox = document.getElementById("probe-box");
+    if (snap.channel_probe && Array.isArray(snap.channel_probe.probe_details)) {
+      probeBox.style.display = "flex";
+      const onlineList = snap.channel_probe.online_models || [];
+      document.getElementById("probe-title").textContent =
+        "在线可用通道 (" + onlineList.length + " / " + (snap.channel_probe.probe_details.length) + ")";
+      document.getElementById("probe-time").textContent =
+        snap.channel_probe.probed_at ? ("测活于 " + formatTime(snap.channel_probe.probed_at)) : "";
+      const chipsEl = document.getElementById("probe-chips");
+      chipsEl.textContent = "";
+      snap.channel_probe.probe_details.forEach(function(p) {
+        if (!p.available) return;
+        const c = document.createElement("span");
+        c.className = "chip chip-online";
+        c.textContent = p.id + " · " + p.latency_ms + "ms";
+        chipsEl.appendChild(c);
+      });
+      if (onlineList.length === 0) {
+        const c = document.createElement("span");
+        c.className = "chip chip-offline";
+        c.textContent = "当前无 200 OK 在线通道";
+        chipsEl.appendChild(c);
+      }
+    } else {
+      probeBox.style.display = "none";
+    }
+
+    document.querySelectorAll("details.result-details[data-task-id]").forEach(function(det) {
+      const tid = det.getAttribute("data-task-id");
+      if (det.open) state.openDetailsIds.add(tid);
+      else state.openDetailsIds.delete(tid);
+    });
+
+    const allTasks = Array.isArray(snap.tasks) ? snap.tasks : [];
+    const visibleTasks = allTasks.filter(function(t) {
+      if (state.filter === "running") return t.status === "running";
+      if (state.filter === "finished") return t.status !== "running";
+      return true;
+    });
+
+    const container = document.getElementById("tasks-container");
+    container.textContent = "";
+
+    if (visibleTasks.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-box";
+      const t = document.createElement("p");
+      t.className = "empty-title";
+      t.textContent = state.filter === "running" ? "当前没有正在运行的外部模型或子代理" : "暂无模型调用记录";
+      const sub = document.createElement("div");
+      sub.textContent = "在对话中调用 ccswitch_chat、多模型会诊、自主代码翻阅或 Codex 托管时，这里会实时滚动显示每个模型的进度与动作流。";
+      empty.appendChild(t);
+      empty.appendChild(sub);
+      container.appendChild(empty);
+      reportSize();
+      return;
+    }
+
+    visibleTasks.forEach(function(task) {
+      const card = document.createElement("div");
+      const isRunning = task.status === "running";
+      const isErr = task.status === "error" || task.status === "interrupted";
+      card.className = "task-card" + (isRunning ? " is-running" : (isErr ? " is-error" : ""));
+
+      const top = document.createElement("div");
+      top.className = "card-top";
+
+      const badges = document.createElement("div");
+      badges.className = "badges";
+
+      const km = kindMeta(task.kind);
+      const kindBadge = document.createElement("span");
+      kindBadge.className = "badge " + km.cls;
+      kindBadge.textContent = task.group_label || km.label;
+      badges.appendChild(kindBadge);
+
+      const modelBadge = document.createElement("span");
+      modelBadge.className = "badge b-model";
+      const dispModel = task.actual_model || task.requested_model || "auto";
+      modelBadge.textContent = task.fallback_from
+        ? (task.fallback_from + " -> " + dispModel)
+        : dispModel;
+      badges.appendChild(modelBadge);
+
+      if (task.permission_mode) {
+        const permBadge = document.createElement("span");
+        permBadge.className = "badge b-perm";
+        permBadge.textContent = task.permission_mode === "auto-review"
+          ? "自动审查"
+          : (task.permission_mode === "read-only" ? "只读沙盒" : task.permission_mode);
+        badges.appendChild(permBadge);
+      }
+      top.appendChild(badges);
+
+      const st = document.createElement("span");
+      const secStr = Number(task.elapsed_seconds || 0).toFixed(1) + "s";
+      if (isRunning) {
+        st.className = "status-tag st-running";
+        const pDot = document.createElement("span");
+        pDot.className = "dot dot-pulse";
+        st.appendChild(pDot);
+        st.appendChild(document.createTextNode("运行中 · " + secStr));
+      } else if (isErr) {
+        st.className = "status-tag st-error";
+        st.textContent = (task.status === "interrupted" ? "已中断 · " : "失败 · ") + secStr;
+      } else {
+        st.className = "status-tag st-done";
+        st.textContent = "已完成 · " + secStr;
+      }
+      top.appendChild(st);
+      card.appendChild(top);
+
+      const titleEl = document.createElement("p");
+      titleEl.className = "task-title";
+      titleEl.textContent = task.title || "(无标题任务)";
+      card.appendChild(titleEl);
+
+      if (task.workspace_dir) {
+        const wsEl = document.createElement("div");
+        wsEl.className = "task-ws";
+        wsEl.textContent = "工作区: " + task.workspace_dir;
+        card.appendChild(wsEl);
+      }
+
+      if (task.current_action && (isRunning || isErr)) {
+        const act = document.createElement("div");
+        act.className = "live-action" + (isRunning ? " running-bar" : "");
+        act.textContent = task.current_action;
+        card.appendChild(act);
+      }
+
+      const steps = Array.isArray(task.steps) ? task.steps : [];
+      if (steps.length > 0) {
+        const sBox = document.createElement("div");
+        sBox.className = "steps-box";
+        steps.forEach(function(step) {
+          const sRow = document.createElement("div");
+          sRow.className = "step-row";
+
+          const sLeft = document.createElement("div");
+          sLeft.className = "step-left";
+
+          const tSpan = document.createElement("span");
+          tSpan.className = "step-time";
+          tSpan.textContent = "+" + Number(step.rel_s || 0).toFixed(1) + "s";
+          sLeft.appendChild(tSpan);
+
+          const lSpan = document.createElement("span");
+          lSpan.className = "step-label";
+          lSpan.textContent = step.label || "";
+          sLeft.appendChild(lSpan);
+          sRow.appendChild(sLeft);
+
+          if (step.file_uri) {
+            const openBtn = document.createElement("button");
+            openBtn.type = "button";
+            openBtn.className = "open-file-link";
+            openBtn.textContent = "打开文件";
+            openBtn.addEventListener("click", function() {
+              openFileInSidePane(step.file_uri);
+            });
+            sRow.appendChild(openBtn);
+          }
+          sBox.appendChild(sRow);
+        });
+        card.appendChild(sBox);
+      }
+
+      const foot = document.createElement("div");
+      foot.className = "meta-foot";
+      const startText = document.createElement("span");
+      startText.textContent = "启动于 " + formatTime(task.started_at);
+      foot.appendChild(startText);
+
+      if (task.usage && task.usage.total_tokens) {
+        const uSpan = document.createElement("span");
+        const rTok = (task.usage.completion_tokens_details && task.usage.completion_tokens_details.reasoning_tokens)
+          ? (" (含思考 " + task.usage.completion_tokens_details.reasoning_tokens + ")")
+          : "";
+        uSpan.textContent = task.usage.total_tokens + " tokens" + rTok;
+        foot.appendChild(uSpan);
+      }
+      card.appendChild(foot);
+
+      const previewText = task.error || task.result_preview;
+      if (previewText) {
+        const det = document.createElement("details");
+        det.className = "result-details";
+        det.setAttribute("data-task-id", task.task_id);
+        if (state.openDetailsIds.has(task.task_id) || isErr) {
+          det.open = true;
+        }
+        const sum = document.createElement("summary");
+        sum.textContent = task.error ? "查看异常详情" : "查看模型输出预览";
+        det.appendChild(sum);
+
+        const pre = document.createElement("pre");
+        pre.className = "preview-pre";
+        pre.textContent = previewText;
+        det.appendChild(pre);
+        card.appendChild(det);
+      }
+
+      container.appendChild(card);
+    });
+
+    reportSize();
+  }
+
+  async function callMonitorState(action) {
+    if (state.pollInFlight && action === "status") return;
+    if (action === "status") state.pollInFlight = true;
+    try {
+      const res = await sendRequest("tools/call", {
+        name: "ccswitch_monitor_state",
+        arguments: { action: action || "status" },
+      });
+      const parsed = parseToolPayload(res);
+      if (parsed) {
+        state.snapshot = parsed;
+        render();
+      }
+    } catch (_err) {
+    } finally {
+      if (action === "status") state.pollInFlight = false;
+    }
+  }
+
+  document.getElementById("filter-bar").addEventListener("click", function(evt) {
+    const btn = evt.target.closest(".filter-btn");
+    if (!btn) return;
+    state.filter = btn.getAttribute("data-filter") || "all";
+    render();
+  });
+
+  document.getElementById("poll-btn").addEventListener("click", function() {
+    state.autoPoll = !state.autoPoll;
+    document.getElementById("poll-btn").textContent = "自动刷新: " + (state.autoPoll ? "开" : "关");
+    if (state.autoPoll) callMonitorState("status");
+  });
+
+  document.getElementById("clear-btn").addEventListener("click", function() {
+    state.openDetailsIds.clear();
+    callMonitorState("clear_finished");
+  });
+
+  document.getElementById("probe-btn").addEventListener("click", async function() {
+    if (state.probing) return;
+    state.probing = true;
+    const btn = document.getElementById("probe-btn");
+    btn.disabled = true;
+    btn.textContent = "测活中...";
+    try {
+      await callMonitorState("probe_channels");
+    } finally {
+      state.probing = false;
+      btn.disabled = false;
+      btn.textContent = "测活渠道";
+    }
+  });
+
+  setInterval(function() {
+    if (!state.autoPoll || document.hidden) return;
+    callMonitorState("status");
+  }, 1200);
+
+  window.addEventListener("message", function(event) {
+    if (event.source !== window.parent) return;
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+    if (msg.id !== undefined && !msg.method && pendingRpc.has(msg.id)) {
+      const entry = pendingRpc.get(msg.id);
+      pendingRpc.delete(msg.id);
+      if (msg.error) entry.reject(new Error(msg.error.message || "RPC error"));
+      else entry.resolve(msg.result);
+      return;
+    }
+    if (msg.method === "ping" && msg.id !== undefined) {
+      postToHost({ jsonrpc: "2.0", id: msg.id, result: {} });
+      return;
+    }
+    if (msg.method === "ui/resource-teardown" && msg.id !== undefined) {
+      postToHost({ jsonrpc: "2.0", id: msg.id, result: {} });
+      return;
+    }
+    if (msg.method === "ui/notifications/host-context-changed") {
+      applyHostContext(msg.params);
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-result") {
+      const parsed = parseToolPayload(msg.params);
+      if (parsed) {
+        if (parsed.initial_filter) state.filter = parsed.initial_filter;
+        state.snapshot = parsed;
+        render();
+      }
+    }
+  });
+
+  sendRequest("ui/initialize", {
+    protocolVersion: "2026-01-26",
+    appInfo: { name: "ccswitch-monitor", version: "1.2.0" },
+    appCapabilities: {},
+  }).then(function(res) {
+    if (res && res.hostContext) applyHostContext(res.hostContext);
+    sendNotification("ui/notifications/initialized", {});
+    callMonitorState("status");
+  }).catch(function() {
+    reportSize();
+  });
+})();
+</script>
+</body>
+</html>

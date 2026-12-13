@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "ccswitch": {
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/server/ccswitch_mcp.py"
+      ],
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "CCSWITCH_BASE_URL": "http://127.0.0.1:15721/v1",
+        "NO_PROXY": "127.0.0.1,localhost",
+        "no_proxy": "127.0.0.1,localhost"
+      }
+    }
+  }
+}

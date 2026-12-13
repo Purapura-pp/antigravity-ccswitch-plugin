@@ -1,0 +1,21 @@
+{
+  "name": "ccswitch",
+  "displayName": "CC Switch Router",
+  "version": "1.2.0",
+  "description": "Connects Antigravity to your local CC Switch routing proxy (127.0.0.1:15721) and Codex CLI toolchain, featuring a live side-pane MCP App ('CC Switch 监控台') for real-time model & subagent progress tracking.",
+  "author": {
+    "name": "Purapura-pp",
+    "url": "https://github.com/Purapura-pp"
+  },
+  "homepage": "https://github.com/Purapura-pp/antigravity-ccswitch-plugin",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Purapura-pp/antigravity-ccswitch-plugin"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "在侧边栏打开 CC Switch 监控台并测活可用渠道",
+    "让 CC Switch 模型自主翻阅当前项目代码做架构与安全审查",
+    "把任务交给本机 Codex 工具链（自动审查模式）执行"
+  ]
+}
