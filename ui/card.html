@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>CC Switch 状态摘要卡</title>
+<title>CC Switch 状态摘要卡 (v1.5.0)</title>
 <style>
 :root {
   color-scheme: light dark;
@@ -21,6 +21,8 @@
   --warn-bg: rgba(251, 191, 36, 0.15);
   --err: #f87171;
   --err-bg: rgba(248, 113, 113, 0.15);
+  --purple: #a78bfa;
+  --purple-bg: rgba(167, 139, 250, 0.15);
   --font: var(--font-sans, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif);
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -39,6 +41,8 @@ html[data-theme="light"] {
   --warn-bg: rgba(180, 83, 9, 0.11);
   --err: #dc2626;
   --err-bg: rgba(220, 38, 38, 0.10);
+  --purple: #6d28d9;
+  --purple-bg: rgba(109, 40, 217, 0.10);
 }
 @media (prefers-color-scheme: light) {
   html:not([data-theme="dark"]) {
@@ -56,6 +60,8 @@ html[data-theme="light"] {
     --warn-bg: rgba(180, 83, 9, 0.11);
     --err: #dc2626;
     --err-bg: rgba(220, 38, 38, 0.10);
+    --purple: #6d28d9;
+    --purple-bg: rgba(109, 40, 217, 0.10);
   }
 }
 * { box-sizing: border-box; }
@@ -74,7 +80,7 @@ html, body {
   padding: 11px 13px;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
 }
 .row {
   display: flex;
@@ -86,7 +92,8 @@ html, body {
 .title-group {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .title {
   font-size: 13px;
@@ -100,7 +107,7 @@ html, body {
   padding: 2px 7px;
   border-radius: 999px;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 10.8px;
   font-weight: 600;
   border: 1px solid var(--border);
   background: var(--bg);
@@ -108,9 +115,29 @@ html, body {
 .p-ok { background: var(--ok-bg); color: var(--ok); border-color: rgba(52, 211, 153, 0.35); }
 .p-warn { background: var(--warn-bg); color: var(--warn); border-color: rgba(251, 191, 36, 0.45); }
 .p-err { background: var(--err-bg); color: var(--err); border-color: rgba(248, 113, 113, 0.40); }
+.p-host { background: var(--purple-bg); color: var(--purple); border-color: rgba(167, 139, 250, 0.40); }
 .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
 .dot-ok { background: var(--ok); }
 .dot-err { background: var(--err); }
+.wl-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.wl-chip {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.wl-chip.c-ok { border-color: rgba(52, 211, 153, 0.38); color: var(--ok); background: var(--ok-bg); }
+.wl-chip.c-prob { border-color: rgba(251, 191, 36, 0.45); color: var(--warn); background: var(--warn-bg); }
+.wl-chip.c-open { border-color: rgba(248, 113, 113, 0.45); color: var(--err); background: var(--err-bg); }
 .grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -125,8 +152,8 @@ html, body {
   flex-direction: column;
   gap: 2px;
 }
-.stat-label { font-size: 11px; color: var(--muted); }
-.stat-val { font-family: var(--mono); font-size: 13px; font-weight: 700; }
+.stat-label { font-size: 10.8px; color: var(--muted); }
+.stat-val { font-family: var(--mono); font-size: 12.8px; font-weight: 700; }
 .bar-wrap {
   height: 5px;
   border-radius: 999px;
@@ -157,51 +184,39 @@ html, body {
   border-color: var(--accent);
   color: var(--accent);
 }
-.foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 11px;
-  color: var(--muted);
-  font-family: var(--mono);
-}
 </style>
 </head>
 <body>
 <div class="card" id="card-root">
   <div class="row">
     <div class="title-group">
-      <h2 class="title">CC Switch 路由与 KV 缓存快照</h2>
+      <h2 class="title">CC Switch v1.5.0 五大白名单摘要</h2>
       <span class="pill" id="router-pill"><span class="dot dot-ok" id="r-dot"></span><span id="r-txt">127.0.0.1:15721</span></span>
       <span class="pill" id="billing-pill">计费检测中</span>
+      <span class="pill p-ok" id="saved-pill">Saved $0.0000</span>
     </div>
     <div style="display:flex;gap:5px">
       <button type="button" class="btn" id="refresh-btn">刷新</button>
       <button type="button" class="btn btn-accent" id="open-pane-btn">打开侧栏监控台</button>
     </div>
   </div>
+  <div class="wl-strip" id="wl-strip"></div>
   <div class="grid">
     <div class="stat">
-      <span class="stat-label">KV 前缀缓存命中率</span>
+      <span class="stat-label">KV Hit % (前缀缓存)</span>
       <span class="stat-val" id="kv-val">--</span>
       <div class="bar-wrap"><div class="bar-fill" id="kv-bar" style="width:0%"></div></div>
     </div>
     <div class="stat">
-      <span class="stat-label">冻结语料池 / 任务数</span>
-      <span class="stat-val" id="pool-val">0 池 · 0 任务</span>
-      <span class="stat-label" id="run-sub">运行中 0</span>
-    </div>
-    <div class="stat">
-      <span class="stat-label">思考链 / 总输出 Tokens</span>
-      <span class="stat-val" id="cot-val">0 / 0</span>
+      <span class="stat-label">CoT Load % / 总输出</span>
+      <span class="stat-val" id="cot-val">0% · 0 tok</span>
       <span class="stat-label" id="cost-sub">等效 $0.0000</span>
     </div>
-  </div>
-  <div class="foot">
-    <span id="online-hint">在线通道: 未测活</span>
-    <span id="codex-hint"></span>
+    <div class="stat">
+      <span class="stat-label">宿主接管 (R20 / R60)</span>
+      <span class="stat-val" id="host-val">0 / 0</span>
+      <span class="stat-label" id="run-sub">运行中 0 · 语料池 0</span>
+    </div>
   </div>
 </div>
 <script>
@@ -245,7 +260,7 @@ html, body {
   }
   function reportSize() {
     const el = document.getElementById("card-root");
-    const h = Math.ceil((el ? el.getBoundingClientRect().height : 160) + 4);
+    const h = Math.ceil((el ? el.getBoundingClientRect().height : 175) + 4);
     const w = Math.max(300, Math.ceil(document.documentElement.clientWidth || 420));
     notify("ui/notifications/size-changed", { width: w, height: h });
   }
@@ -279,34 +294,51 @@ html, body {
     const bw = snap.billing_window || {};
     const bPill = document.getElementById("billing-pill");
     bPill.className = "pill " + (bw.is_offpeak ? "p-ok" : "p-warn");
-    bPill.textContent = bw.is_offpeak ? "闲时 5 折" : ("高峰时段 · " + (bw.minutes_until_offpeak || 0) + "m 后闲时");
+    bPill.textContent = bw.is_offpeak ? "闲时 5 折" : ("高峰 · " + (bw.minutes_until_offpeak || 0) + "m 后闲时");
 
     const kvs = snap.kv_cache_summary || {};
+    document.getElementById("saved-pill").textContent = "Saved $" + Number(kvs.saved_usd || 0).toFixed(4);
+
+    // 5 Whitelist Channel Strip
+    const wlStrip = document.getElementById("wl-strip");
+    wlStrip.textContent = "";
+    const wl = Array.isArray(snap.whitelist_channels) ? snap.whitelist_channels : [];
+    wl.forEach(function(ch) {
+      const st = ch.ui_state_badge || "HEALTHY";
+      const isOpen = ch.breaker_state === "OPEN" || st.indexOf("OPEN") === 0;
+      const isProb = ch.breaker_state === "HALF_OPEN" || st === "PROBING";
+      const c = document.createElement("span");
+      c.className = "wl-chip " + (isOpen ? "c-open" : (isProb ? "c-prob" : "c-ok"));
+      const ttftTxt = ch.ttft_ms != null ? (" · " + ch.ttft_ms + "ms") : "";
+      c.textContent = "R" + ch.rank + " " + ch.canonical_id + " [" + st + "]" + ttftTxt;
+      wlStrip.appendChild(c);
+    });
+
     const kvVal = document.getElementById("kv-val");
     const kvBar = document.getElementById("kv-bar");
     if (kvs.overall_cache_hit_ratio !== null && kvs.overall_cache_hit_ratio !== undefined) {
       const pct = Number(kvs.overall_cache_hit_ratio) * 100;
       kvVal.textContent = pct.toFixed(1) + "% (" + fmtTok(kvs.prompt_cache_hit_tokens) + ")";
       kvBar.style.width = Math.min(100, Math.max(2, pct)) + "%";
-      kvBar.style.background = pct >= 80 ? "var(--ok)" : (pct < 50 ? "var(--warn)" : "var(--accent)");
+      kvBar.style.background = pct >= 90 ? "var(--ok)" : (pct >= 50 ? "var(--accent)" : "var(--warn)");
     } else {
       kvVal.textContent = "待采样";
       kvBar.style.width = "0%";
     }
 
-    const pools = Array.isArray(snap.corpus_pools) ? snap.corpus_pools.length : 0;
-    const cnt = snap.counts || {};
-    document.getElementById("pool-val").textContent = pools + " 池 · " + (cnt.total || 0) + " 任务";
-    document.getElementById("run-sub").textContent = "运行中 " + (cnt.running || 0) + " · 已完成 " + (cnt.done || 0);
-
-    document.getElementById("cot-val").textContent = fmtTok(kvs.total_reasoning_tokens) + " / " + fmtTok(kvs.total_output_tokens);
+    const outTok = Number(kvs.total_output_tokens || 0);
+    const cotPct = outTok > 0 ? ((Number(kvs.total_reasoning_tokens || 0) / outTok) * 100).toFixed(0) : "0";
+    document.getElementById("cot-val").textContent = cotPct + "% · " + fmtTok(outTok);
     document.getElementById("cost-sub").textContent = "官方等效 $" + Number(kvs.estimated_cost_usd || 0).toFixed(4);
 
-    const probe = snap.channel_probe;
-    document.getElementById("online-hint").textContent = (probe && Array.isArray(probe.online_models))
-      ? ("在线通道(" + probe.online_models.length + "): " + probe.online_models.slice(0, 4).join(", "))
-      : "在线通道: 点击侧栏监控台可一键测活";
-    document.getElementById("codex-hint").textContent = snap.codex_configured_model ? ("Codex: " + snap.codex_configured_model) : "";
+    const hc = snap.host_takeover_card || {};
+    const r20 = Number(hc.rank20_fast_subagent || 0);
+    const r60 = Number(hc.rank60_high_subagent || 0) + Number(hc.rank60_master_self || 0);
+    document.getElementById("host-val").textContent = "R20: " + r20 + " / R60: " + r60;
+
+    const pools = Array.isArray(snap.corpus_pools) ? snap.corpus_pools.length : 0;
+    const cnt = snap.counts || {};
+    document.getElementById("run-sub").textContent = "运行中 " + (cnt.running || 0) + " · 语料池 " + pools;
     reportSize();
   }
 
@@ -357,7 +389,7 @@ html, body {
 
   request("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "ccswitch-inline-card", version: "1.4.0" },
+    appInfo: { name: "ccswitch-inline-card", version: "1.5.0" },
     appCapabilities: {},
   }).then(function(res) {
     if (res && res.hostContext) applyCtx(res.hostContext);

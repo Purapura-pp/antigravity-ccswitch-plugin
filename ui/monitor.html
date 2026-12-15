@@ -347,6 +347,124 @@ html, body {
   border-top: 1px dashed var(--border);
   font-size: 11px;
 }
+.wl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  gap: 8px;
+}
+.wl-card {
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  padding: 8px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wl-card.wl-open {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: linear-gradient(180deg, var(--err-bg), var(--surface) 55%);
+}
+.wl-card.wl-probing {
+  border-color: rgba(251, 191, 36, 0.55);
+}
+.wl-card.wl-host {
+  border-style: dashed;
+  border-color: rgba(167, 139, 250, 0.45);
+}
+.wl-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.wl-name {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.wl-rank {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-alt);
+  color: var(--muted);
+}
+.wl-state {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1.5px 6px;
+  border-radius: 999px;
+}
+.ws-healthy { background: var(--ok-bg); color: var(--ok); }
+.ws-probing { background: var(--warn-bg); color: var(--warn); }
+.ws-open { background: var(--err-bg); color: var(--err); }
+.ws-host { background: var(--purple-bg); color: var(--purple); }
+.wl-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px 6px;
+  font-family: var(--mono);
+  font-size: 10.6px;
+  color: var(--muted);
+}
+.wl-metrics b {
+  color: var(--fg);
+  font-weight: 600;
+}
+.wl-bar-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  overflow: hidden;
+}
+.wl-bar-fill {
+  height: 100%;
+  transition: width 0.2s ease;
+}
+.wl-diag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.diag-cap {
+  font-family: var(--mono);
+  font-size: 9.8px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+}
+.diag-cap.diag-err {
+  background: var(--err-bg);
+  color: var(--err);
+  border-color: rgba(248, 113, 113, 0.45);
+}
+.diag-cap.diag-info {
+  background: var(--accent-bg);
+  color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.4);
+}
+details.debug-drawer {
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  background: var(--surface);
+  font-size: 11px;
+  color: var(--muted);
+}
+details.debug-drawer summary {
+  cursor: pointer;
+  user-select: none;
+  font-family: var(--mono);
+}
 .b-model {
   font-family: var(--mono);
   font-weight: 600;
@@ -498,7 +616,8 @@ details.result-details summary {
         </span>
       </div>
       <div class="actions">
-        <button type="button" class="action-btn" id="probe-btn" title="并发测活上游所有模型通道">测活渠道</button>
+        <button type="button" class="action-btn" id="probe-btn" title="使用 G0 非思考模式并发测活五大白名单通道语义 TTFT">测活白名单</button>
+        <button type="button" class="action-btn" id="reset-brk-btn" title="重置五大白名单通道熔断计数器">重置熔断</button>
         <button type="button" class="action-btn" id="poll-btn" title="切换每秒实时自动刷新">自动刷新: 开</button>
         <button type="button" class="action-btn" id="clear-btn" title="清空已结束的历史记录">清理历史</button>
       </div>
@@ -522,15 +641,14 @@ details.result-details summary {
     </div>
   </div>
 
-  <div class="probe-box" id="probe-box" style="display:none">
-    <div class="probe-head">
-      <span id="probe-title">上游渠道健康状态</span>
-      <span id="probe-time"></span>
-    </div>
-    <div class="chip-list" id="probe-chips"></div>
-  </div>
+  <div id="whitelist-grid" class="wl-grid"></div>
 
   <div id="tasks-container" class="task-list"></div>
+
+  <details class="debug-drawer" id="blocked-drawer" style="display:none">
+    <summary id="blocked-summary">调试抽屉：已物理屏蔽的非白名单通道 (0)</summary>
+    <div class="chip-list" id="blocked-chips" style="margin-top:6px"></div>
+  </details>
 </div>
 
 <script>
@@ -546,7 +664,8 @@ details.result-details summary {
     openDetailsIds: new Set(),
     lastKvSig: "",
     lastPoolsSig: "",
-    lastProbeSig: "",
+    lastWlSig: "",
+    lastBlockedSig: "",
     canUpdateContext: false,
     canMessage: false,
     attachedTaskId: "",
@@ -1339,23 +1458,29 @@ details.result-details summary {
         if (snap.kv_cache_summary) {
           const hitPill = document.createElement("span");
           if (kvs.overall_cache_hit_ratio !== null && kvs.overall_cache_hit_ratio !== undefined) {
-            const pct = (Number(kvs.overall_cache_hit_ratio) * 100).toFixed(1) + "%";
-            const ratioNum = Number(kvs.overall_cache_hit_ratio);
-            hitPill.className = "kv-pill " + (ratioNum >= 0.80 ? "kv-good" : (ratioNum < 0.50 ? "kv-warn" : ""));
+            const pctNum = Number(kvs.overall_cache_hit_ratio) * 100;
+            const pct = pctNum.toFixed(1) + "%";
+            hitPill.className = "kv-pill " + (pctNum >= 90 ? "kv-good" : (pctNum < 50 ? "kv-warn" : ""));
             hitPill.textContent =
-              "KV命中 " + pct + " (" +
+              "KV Hit " + pct + " (" +
               formatTok(kvs.prompt_cache_hit_tokens) + "/" +
               formatTok((kvs.prompt_cache_hit_tokens || 0) + (kvs.prompt_cache_miss_tokens || 0)) + ")";
           } else {
             hitPill.className = "kv-pill kv-neutral";
-            hitPill.textContent = "KV缓存: 待采样";
+            hitPill.textContent = "KV Hit: 待采样";
           }
           kvRow.appendChild(hitPill);
 
+          const savedPill = document.createElement("span");
+          savedPill.className = "kv-pill kv-good";
+          savedPill.textContent = "Saved $" + Number(kvs.saved_usd || 0).toFixed(4);
+          kvRow.appendChild(savedPill);
+
           if (kvs.total_output_tokens > 0) {
+            const cotLoad = ((Number(kvs.total_reasoning_tokens || 0) / Math.max(1, Number(kvs.total_output_tokens))) * 100).toFixed(0);
             const cotPill = document.createElement("span");
             cotPill.className = "kv-pill kv-neutral";
-            cotPill.textContent = "思考 " + formatTok(kvs.total_reasoning_tokens) + " / 输出 " + formatTok(kvs.total_output_tokens);
+            cotPill.textContent = "CoT Load " + cotLoad + "% (" + formatTok(kvs.total_reasoning_tokens) + "/" + formatTok(kvs.total_output_tokens) + ")";
             kvRow.appendChild(cotPill);
           }
         }
@@ -1400,40 +1525,206 @@ details.result-details summary {
       }
     }
 
-    const probeBox = document.getElementById("probe-box");
-    if (snap.channel_probe && Array.isArray(snap.channel_probe.probe_details)) {
-      setDisplay(probeBox, "flex");
-      const probeSig = JSON.stringify(snap.channel_probe);
-      if (probeSig !== state.lastProbeSig) {
-        state.lastProbeSig = probeSig;
-        const onlineList = snap.channel_probe.online_models || [];
+    // v1.5.0: Render 5 Whitelist External Channel Cards + 1 Antigravity Host Takeover Card
+    const wlList = Array.isArray(snap.whitelist_channels) ? snap.whitelist_channels : [];
+    const hostCard = snap.host_takeover_card || {};
+    const wlSig = JSON.stringify([wlList, hostCard]);
+    if (wlSig !== state.lastWlSig) {
+      state.lastWlSig = wlSig;
+      const wlGrid = document.getElementById("whitelist-grid");
+      wlGrid.textContent = "";
+
+      wlList.forEach(function(ch) {
+        const stBadge = ch.ui_state_badge || "HEALTHY";
+        const isOpen = ch.breaker_state === "OPEN" || stBadge.indexOf("OPEN") === 0;
+        const isProbing = ch.breaker_state === "HALF_OPEN" || stBadge === "PROBING";
+        const card = document.createElement("div");
+        card.className = "wl-card" + (isOpen ? " wl-open" : (isProbing ? " wl-probing" : ""));
+
+        const top = document.createElement("div");
+        top.className = "wl-top";
+
+        const leftGrp = document.createElement("div");
+        leftGrp.style.display = "flex";
+        leftGrp.style.alignItems = "center";
+        leftGrp.style.gap = "5px";
+        const rk = document.createElement("span");
+        rk.className = "wl-rank";
+        rk.textContent = "R" + ch.rank;
+        const nm = document.createElement("span");
+        nm.className = "wl-name";
+        nm.textContent = ch.canonical_id;
+        leftGrp.appendChild(rk);
+        leftGrp.appendChild(nm);
+        top.appendChild(leftGrp);
+
+        const stSpan = document.createElement("span");
+        stSpan.className = "wl-state " + (isOpen ? "ws-open" : (isProbing ? "ws-probing" : "ws-healthy"));
+        stSpan.textContent = stBadge;
+        top.appendChild(stSpan);
+        card.appendChild(top);
+
+        // Effort badge + TTFT + Saved USD + Err% + Esc% + CoT Load%
+        const met = document.createElement("div");
+        met.className = "wl-metrics";
+
+        const mEffort = document.createElement("span");
+        mEffort.textContent = "档位 ";
+        const bEff = document.createElement("b");
+        bEff.textContent = ch.effort_badge || "-";
+        mEffort.appendChild(bEff);
+
+        const mTtft = document.createElement("span");
+        mTtft.textContent = "TTFT ";
+        const bTtft = document.createElement("b");
+        bTtft.textContent = ch.ttft_ms != null ? (ch.ttft_ms + "ms") : "--";
+        mTtft.appendChild(bTtft);
+
+        const mKv = document.createElement("span");
+        const kvPct = ch.kv_hit_ratio != null ? (Number(ch.kv_hit_ratio) * 100) : null;
+        mKv.textContent = "KV Hit ";
+        const bKv = document.createElement("b");
+        bKv.textContent = kvPct != null ? (kvPct.toFixed(1) + "%") : "--";
+        mKv.appendChild(bKv);
+
+        const mCot = document.createElement("span");
+        const cotPct = ch.cot_load_ratio != null ? (Number(ch.cot_load_ratio) * 100) : null;
+        mCot.textContent = "CoT Load ";
+        const bCot = document.createElement("b");
+        bCot.textContent = cotPct != null ? (cotPct.toFixed(0) + "%") : "--";
+        mCot.appendChild(bCot);
+
+        const mErr = document.createElement("span");
+        mErr.textContent = "Err / Esc ";
+        const bErr = document.createElement("b");
+        bErr.textContent =
+          (Number(ch.weighted_error_rate || 0) * 100).toFixed(0) + "% / " +
+          (Number(ch.passive_escalation_rate || 0) * 100).toFixed(0) + "%";
+        mErr.appendChild(bErr);
+
+        const mSaved = document.createElement("span");
+        mSaved.textContent = "Saved ";
+        const bSav = document.createElement("b");
+        bSav.textContent = "$" + Number(ch.saved_usd || 0).toFixed(4);
+        mSaved.appendChild(bSav);
+
+        met.appendChild(mEffort);
+        met.appendChild(mTtft);
+        met.appendChild(mKv);
+        met.appendChild(mCot);
+        met.appendChild(mErr);
+        met.appendChild(mSaved);
+        card.appendChild(met);
+
+        // KV Hit % Progress Bar (>=90% green, 50-90% blue, <50% amber)
+        const track = document.createElement("div");
+        track.className = "wl-bar-track";
+        const fill = document.createElement("div");
+        fill.className = "wl-bar-fill";
+        if (kvPct != null) {
+          fill.style.width = Math.min(100, Math.max(3, kvPct)) + "%";
+          fill.style.background = kvPct >= 90 ? "var(--ok)" : (kvPct >= 50 ? "var(--accent)" : "var(--warn)");
+        } else {
+          fill.style.width = "0%";
+        }
+        track.appendChild(fill);
+        card.appendChild(track);
+
+        // 5 Diagnostic Capsules
+        const diagList = Array.isArray(ch.diagnostic_badges) ? ch.diagnostic_badges : [];
+        if (diagList.length > 0) {
+          const dRow = document.createElement("div");
+          dRow.className = "wl-diag-row";
+          diagList.forEach(function(d) {
+            const cap = document.createElement("span");
+            const isCrit = d === "QUALITY-DEGRADED" || d === "COT-TRUNCATED";
+            const isInfo = d === "ULTRA->MAX FALLBACK";
+            cap.className = "diag-cap" + (isCrit ? " diag-err" : (isInfo ? " diag-info" : ""));
+            cap.textContent = d;
+            dRow.appendChild(cap);
+          });
+          card.appendChild(dRow);
+        }
+
+        wlGrid.appendChild(card);
+      });
+
+      // 6th Card: Antigravity Host Takeover Telemetry Card (Rank 20 / Rank 60)
+      const hCard = document.createElement("div");
+      hCard.className = "wl-card wl-host";
+      const hTop = document.createElement("div");
+      hTop.className = "wl-top";
+      const hLeft = document.createElement("div");
+      hLeft.style.display = "flex";
+      hLeft.style.alignItems = "center";
+      hLeft.style.gap = "5px";
+      const hRk = document.createElement("span");
+      hRk.className = "wl-rank";
+      hRk.textContent = "R20/R60";
+      const hNm = document.createElement("span");
+      hNm.className = "wl-name";
+      hNm.textContent = "反重力宿主接管";
+      hLeft.appendChild(hRk);
+      hLeft.appendChild(hNm);
+      hTop.appendChild(hLeft);
+
+      const hSt = document.createElement("span");
+      hSt.className = "wl-state ws-host";
+      hSt.textContent = "HOST GUARD";
+      hTop.appendChild(hSt);
+      hCard.appendChild(hTop);
+
+      const hMet = document.createElement("div");
+      hMet.className = "wl-metrics";
+      function addHostMetric(lbl, val) {
+        const sp = document.createElement("span");
+        sp.textContent = lbl + " ";
+        const b = document.createElement("b");
+        b.textContent = String(val);
+        sp.appendChild(b);
+        hMet.appendChild(sp);
+      }
+      addHostMetric("R20 Hydrogen", hostCard.rank20_fast_subagent || 0);
+      addHostMetric("Neon 定级", "R" + (hostCard.neon_calibrated_rank || 20));
+      addHostMetric("R60 Pro子代理", hostCard.rank60_high_subagent || 0);
+      addHostMetric("R60 主控亲办", hostCard.rank60_master_self || 0);
+      hCard.appendChild(hMet);
+
+      if ((hostCard.payload_fatal_aborts || 0) > 0) {
+        const dRow = document.createElement("div");
+        dRow.className = "wl-diag-row";
+        const cap = document.createElement("span");
+        cap.className = "diag-cap diag-info";
+        cap.textContent = "PAYLOAD-FATAL 免熔断拦截 x" + hostCard.payload_fatal_aborts;
+        dRow.appendChild(cap);
+        hCard.appendChild(dRow);
+      }
+      wlGrid.appendChild(hCard);
+    }
+
+    // Collapsed Debug Drawer for Blocked Non-Whitelist Channels
+    const blockedList = Array.isArray(snap.blocked_non_whitelist_models) ? snap.blocked_non_whitelist_models : [];
+    const drawer = document.getElementById("blocked-drawer");
+    if (blockedList.length > 0) {
+      setDisplay(drawer, "block");
+      const bSig = JSON.stringify(blockedList);
+      if (bSig !== state.lastBlockedSig) {
+        state.lastBlockedSig = bSig;
         setText(
-          document.getElementById("probe-title"),
-          "在线可用通道 (" + onlineList.length + " / " + (snap.channel_probe.probe_details.length) + ")"
+          document.getElementById("blocked-summary"),
+          "调试抽屉：已物理屏蔽的非白名单通道 (" + blockedList.length + " 个，路由层拒绝调用)"
         );
-        setText(
-          document.getElementById("probe-time"),
-          snap.channel_probe.probed_at ? ("测活于 " + formatTime(snap.channel_probe.probed_at)) : ""
-        );
-        const chipsEl = document.getElementById("probe-chips");
-        chipsEl.textContent = "";
-        snap.channel_probe.probe_details.forEach(function(p) {
-          if (!p.available) return;
-          const c = document.createElement("span");
-          c.className = "chip chip-online";
-          c.textContent = p.id + " · " + p.latency_ms + "ms";
-          chipsEl.appendChild(c);
-        });
-        if (onlineList.length === 0) {
+        const bChips = document.getElementById("blocked-chips");
+        bChips.textContent = "";
+        blockedList.forEach(function(m) {
           const c = document.createElement("span");
           c.className = "chip chip-offline";
-          c.textContent = "当前无 200 OK 在线通道";
-          chipsEl.appendChild(c);
-        }
+          c.textContent = "BLOCKED · " + (m.id || m);
+          bChips.appendChild(c);
+        });
       }
     } else {
-      setDisplay(probeBox, "none");
-      state.lastProbeSig = "";
+      setDisplay(drawer, "none");
     }
 
     const allTasks = Array.isArray(snap.tasks) ? snap.tasks : [];
@@ -1579,18 +1870,22 @@ details.result-details summary {
     callMonitorState("clear_corpus_pools");
   });
 
+  document.getElementById("reset-brk-btn").addEventListener("click", function() {
+    callMonitorState("reset_breakers");
+  });
+
   document.getElementById("probe-btn").addEventListener("click", async function() {
     if (state.probing) return;
     state.probing = true;
     const btn = document.getElementById("probe-btn");
     btn.disabled = true;
-    btn.textContent = "测活中...";
+    btn.textContent = "G0测活中...";
     try {
       await callMonitorState("probe_channels");
     } finally {
       state.probing = false;
       btn.disabled = false;
-      btn.textContent = "测活渠道";
+      btn.textContent = "测活白名单";
     }
   });
 
@@ -1635,7 +1930,7 @@ details.result-details summary {
 
   sendRequest("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "ccswitch-monitor", version: "1.4.0" },
+    appInfo: { name: "ccswitch-monitor", version: "1.5.0" },
     appCapabilities: {},
   }).then(function(res) {
     if (res && res.hostCapabilities && typeof res.hostCapabilities === "object") {

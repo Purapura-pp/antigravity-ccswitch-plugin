@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-Antigravity `PreInvocation` Lifecycle Hook for `#ccswitch` Local Instant Status & Preflight.
+Antigravity `PreInvocation` Lifecycle Hook for `#ccswitch` Zero-Token Instant Ledger & Preflight (v1.5.0).
 
 Dual-mode behavior (gated strictly on `invocationNum == 0` so multi-step tool loops add zero overhead):
 1. Pure local query (`#ccswitch`, `#ccswitch status`, `#ccswitch kv`, `#ccswitch help`):
-   Probes local CC Switch (`127.0.0.1:15721`), DeepSeek UTC 50% off-peak clock, `~/.codex/config.toml`,
-   and persistent KV cache telemetry in <200ms, renders an inline Markdown dashboard directly via
-   `systemMessage.metadata.user_markdown` (`systemMessage: ""`), and sets
-   `"terminationBehavior": "terminate"` -> 0 LLM calls, 0 tokens consumed.
+   Reads atomic `ccswitch_runtime_state.json` (`~/.gemini/ccswitch_runtime_state.json` / `${PLUGIN_DATA}` /
+   temp mirror), probes local CC Switch (`127.0.0.1:15721`) TCP liveness, and renders the 5 Whitelist
+   Channels' breaker countdowns, semantic TTFT, KV hit ratios, Host Takeover stats (Rank 20 / Rank 60),
+   and cumulative `Saved USD` via `systemMessage.metadata.user_markdown` (`terminationBehavior: "terminate"`)
+   -> 0 LLM calls, 0 tokens consumed.
 2. Task prefix (`#ccswitch <task instructions>`):
-   Injects a compact preflight `systemMessage` with live router liveness, billing window, and
-   cached online channels (`"terminationBehavior": ""`) so the main agent dispatches immediately.
+   Injects a compact preflight `systemMessage` with live 5-whitelist breaker availability and UTC off-peak
+   status (`terminationBehavior: ""`) so the main agent dispatches immediately.
 """
 
 import json
@@ -33,6 +34,14 @@ try:
 except Exception:
     inspect_billing_window = None  # type: ignore
 
+DEFAULT_WHITELIST_ROWS = [
+    {"rank": 10, "canonical_id": "deepseek-v4-flash", "effort_badge": "G2 · HIGH"},
+    {"rank": 30, "canonical_id": "gpt-6.2-sol", "effort_badge": "HIGH"},
+    {"rank": 40, "canonical_id": "gpt-6-astra", "effort_badge": "ULTRA"},
+    {"rank": 50, "canonical_id": "gpt-6.2-astra", "effort_badge": "ULTRA"},
+    {"rank": 55, "canonical_id": "gpt-6.3-astra", "effort_badge": "ULTRA"},
+]
+
 PURE_STATUS_ARGS = {
     "",
     "status",
@@ -40,12 +49,14 @@ PURE_STATUS_ARGS = {
     "cache",
     "channels",
     "models",
+    "breakers",
     "help",
     "?",
     "状态",
     "缓存",
     "渠道",
     "监控",
+    "熔断",
 }
 
 
@@ -67,38 +78,21 @@ def _extract_clean_user_input(raw: str) -> str:
     return txt
 
 
-def _read_codex_model() -> str:
-    cfg = os.path.expanduser("~/.codex/config.toml")
-    if not os.path.isfile(cfg):
-        return "未配置"
-    try:
-        with open(cfg, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                s = line.strip()
-                if s.startswith("["):
-                    break
-                m = re.match(r'^model\s*=\s*["\']([^"\']+)["\']', s)
-                if m:
-                    return m.group(1)
-    except OSError:
-        pass
-    return "未指定"
-
-
-def _candidate_state_files() -> List[str]:
+def _candidate_runtime_files() -> List[str]:
     candidates: List[str] = []
-    explicit = os.environ.get("CCSWITCH_STATE_FILE", "").strip()
+    explicit = os.environ.get("CCSWITCH_RUNTIME_STATE_FILE", "").strip()
     if explicit and "${" not in explicit:
         candidates.append(explicit)
     pdata = os.environ.get("PLUGIN_DATA", "").strip()
     if pdata and "${" not in pdata:
-        candidates.append(os.path.join(pdata, "ccswitch_live_state.json"))
-    candidates.append(os.path.join(tempfile.gettempdir(), "antigravity_ccswitch_live_state.json"))
+        candidates.append(os.path.join(pdata, "ccswitch_runtime_state.json"))
+    candidates.append(os.path.join(os.path.expanduser("~"), ".gemini", "ccswitch_runtime_state.json"))
+    candidates.append(os.path.join(tempfile.gettempdir(), "antigravity_ccswitch_runtime_state.json"))
     return candidates
 
 
-def _load_latest_state() -> Dict[str, Any]:
-    existing = [p for p in _candidate_state_files() if os.path.isfile(p)]
+def _load_latest_json(paths: List[str]) -> Dict[str, Any]:
+    existing = [p for p in paths if os.path.isfile(p)]
     if not existing:
         return {}
     existing.sort(key=lambda p: os.path.getmtime(p), reverse=True)
@@ -140,57 +134,35 @@ def _collect_local_snapshot() -> Dict[str, Any]:
         else {"window": "UNKNOWN", "is_offpeak": True, "minutes_until_offpeak": 0}
     )
 
-    state = _load_latest_state()
-    tasks_map = state.get("tasks") if isinstance(state.get("tasks"), dict) else {}
-    tasks = list(tasks_map.values())
+    ledger = _load_latest_json(_candidate_runtime_files())
+    channels = ledger.get("whitelist_channels")
+    if not isinstance(channels, list) or not channels:
+        channels = [
+            {
+                **row,
+                "ui_state_badge": "HEALTHY",
+                "ttft_ms": None,
+                "kv_hit_ratio": None,
+                "weighted_error_rate": 0.0,
+                "passive_escalation_rate": 0.0,
+                "saved_usd": 0.0,
+                "diagnostic_badges": [],
+            }
+            for row in DEFAULT_WHITELIST_ROWS
+        ]
 
-    running_cnt = sum(1 for t in tasks if isinstance(t, dict) and t.get("status") == "running")
-    done_cnt = sum(1 for t in tasks if isinstance(t, dict) and t.get("status") == "done")
-    err_cnt = sum(1 for t in tasks if isinstance(t, dict) and t.get("status") in ("error", "interrupted"))
-
-    hit_toks = 0
-    miss_toks = 0
-    cot_toks = 0
-    out_toks = 0
-    cost_usd = 0.0
-    jitter_warn = False
-
-    for t in tasks:
-        if not isinstance(t, dict):
-            continue
-        kvt = t.get("kv_telemetry")
-        if isinstance(kvt, dict):
-            if kvt.get("cache_reported"):
-                hit_toks += int(kvt.get("prompt_cache_hit_tokens") or 0)
-                miss_toks += int(kvt.get("prompt_cache_miss_tokens") or 0)
-            cot_toks += int(kvt.get("reasoning_tokens") or 0)
-            out_toks += int(kvt.get("total_output_tokens") or 0)
-            cost_usd += float(kvt.get("estimated_cost_usd") or 0.0)
-            if kvt.get("relay_pool_jitter_warning"):
-                jitter_warn = True
-
-    denom = hit_toks + miss_toks
-    hit_ratio: Optional[float] = (hit_toks / denom) if denom > 0 else None
-
-    probe = state.get("channel_probe") if isinstance(state.get("channel_probe"), dict) else {}
-    online_models = probe.get("online_models") if isinstance(probe.get("online_models"), list) else []
+    kvs = ledger.get("kv_cache_summary") if isinstance(ledger.get("kv_cache_summary"), dict) else {}
+    host_card = ledger.get("host_takeover_card") if isinstance(ledger.get("host_takeover_card"), dict) else {}
+    counts = ledger.get("counts") if isinstance(ledger.get("counts"), dict) else {}
 
     return {
         "host_port": f"{host}:{port}",
         "reachable": reachable,
-        "codex_model": _read_codex_model(),
         "billing": billing,
-        "running_cnt": running_cnt,
-        "done_cnt": done_cnt,
-        "err_cnt": err_cnt,
-        "hit_toks": hit_toks,
-        "miss_toks": miss_toks,
-        "hit_ratio": hit_ratio,
-        "cot_toks": cot_toks,
-        "out_toks": out_toks,
-        "cost_usd": cost_usd,
-        "jitter_warn": jitter_warn,
-        "online_models": online_models,
+        "channels": channels,
+        "kvs": kvs,
+        "host_card": host_card,
+        "counts": counts,
     }
 
 
@@ -203,43 +175,58 @@ def _build_instant_markdown(snap: Dict[str, Any]) -> str:
         mins = bw.get("minutes_until_offpeak") or 0
         bill_str = f"🟡 高峰原价窗口（约 `{mins}` 分钟后转入五折闲时）"
 
-    if snap["hit_ratio"] is not None:
-        pct = snap["hit_ratio"] * 100.0
-        kv_str = (
-            f"**{pct:.1f}%**（命中 `{_fmt_tok(snap['hit_toks'])}` / "
-            f"未命中 `{_fmt_tok(snap['miss_toks'])}`）"
-        )
-    else:
-        kv_str = "待采样（尚未运行带 KV 遥测的任务）"
+    kvs = snap["kvs"]
+    hit_toks = int(kvs.get("prompt_cache_hit_tokens") or 0)
+    miss_toks = int(kvs.get("prompt_cache_miss_tokens") or 0)
+    overall_ratio = kvs.get("overall_cache_hit_ratio")
+    saved_usd = float(kvs.get("saved_usd") or 0.0)
+    cost_usd = float(kvs.get("estimated_cost_usd") or 0.0)
 
-    online = snap["online_models"]
-    online_str = (
-        ", ".join(f"`{m}`" for m in online[:8]) + (f" 等 {len(online)} 个" if len(online) > 8 else "")
-        if online
-        else "暂无缓存测活记录（可在侧栏监控台点击「测活渠道」）"
+    kv_str = (
+        f"**{float(overall_ratio) * 100:.1f}%**（命中 `{_fmt_tok(hit_toks)}` / 未命中 `{_fmt_tok(miss_toks)}`）"
+        if overall_ratio is not None
+        else "待采样"
     )
+    hc = snap["host_card"]
+    r20 = int(hc.get("rank20_fast_subagent") or 0)
+    r60_sub = int(hc.get("rank60_high_subagent") or 0)
+    r60_self = int(hc.get("rank60_master_self") or 0)
+    cnt = snap["counts"]
 
     lines = [
-        "### ⚡ CC Switch 本地只读状态快查（0 Token 秒回）",
+        "### ⚡ CC Switch v1.5.0 五大白名单实时状态账本（0 Token 秒回）",
         "",
-        "| 监控指标 | 当前实时状态 |",
+        "| 全局指标 | 实时状态 |",
         "| :--- | :--- |",
-        f"| **本地路由端口** | {route_str} |",
-        f"| **DeepSeek 计费时段** | {bill_str} |",
-        f"| **累计 KV 缓存命中率** | {kv_str} |",
-        f"| **任务队列统计** | 运行中 `{snap['running_cnt']}` · 已完成 `{snap['done_cnt']}` · 异常 `{snap['err_cnt']}` |",
-        f"| **思考链 / 总输出** | `{_fmt_tok(snap['cot_toks'])}` / `{_fmt_tok(snap['out_toks'])}`（官方等效 \\${snap['cost_usd']:.4f}） |",
-        f"| **Codex 默认配置模型** | `{snap['codex_model']}` |",
-        f"| **最近测活在线通道** | {online_str} |",
+        f"| **本地网关 / 计费窗口** | {route_str} · {bill_str} |",
+        f"| **累计 KV 命中率 / 省钱账单** | {kv_str} · **净省 \\${saved_usd:.4f}**（实际等效 \\${cost_usd:.4f}） |",
+        f"| **反重力宿主接管 (Rank 20 / 60)** | `Rank 20 (Hydrogen)`: `{r20}` 次 · `Rank 60 (Pro 子代理)`: `{r60_sub}` 次 · `Master Self`: `{r60_self}` 次 |",
+        f"| **工单队列计数** | 运行中 `{cnt.get('running', 0)}` · 已完成 `{cnt.get('done', 0)}` · 异常 `{cnt.get('error', 0)}` |",
+        "",
+        "#### 五大白名单外部通道（其余非白名单通道已物理屏蔽）",
+        "",
+        "| Rank | 白名单通道 | 熔断状态 | 思考档位 | 语义 TTFT | KV Hit % | Err % / Esc % | 诊断胶囊 |",
+        "| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :--- |",
     ]
-    if snap["jitter_warn"]:
-        lines.extend([
-            "",
-            "> **⚠ 缓存抖动提示**：检测到相同冻结前缀池下 KV 命中率曾跌破 50%，可能由上游多 Key 号池轮询跨账号隔离引起。",
-        ])
+
+    for ch in snap["channels"]:
+        rk = ch.get("rank", "-")
+        cid = ch.get("canonical_id", "")
+        st_badge = ch.get("ui_state_badge") or "HEALTHY"
+        icon = "🟢" if st_badge == "HEALTHY" else ("🟡" if st_badge == "PROBING" else "🔴")
+        eff = ch.get("effort_badge") or "-"
+        ttft = f"`{ch['ttft_ms']}ms`" if ch.get("ttft_ms") is not None else "`-`"
+        kvr = f"`{float(ch['kv_hit_ratio']) * 100:.1f}%`" if ch.get("kv_hit_ratio") is not None else "`-`"
+        err_p = float(ch.get("weighted_error_rate") or 0.0) * 100.0
+        esc_p = float(ch.get("passive_escalation_rate") or 0.0) * 100.0
+        badges = ", ".join(f"`{b}`" for b in (ch.get("diagnostic_badges") or [])) or "-"
+        lines.append(
+            f"| **{rk}** | `{cid}` | {icon} `{st_badge}` | `{eff}` | {ttft} | {kvr} | `{err_p:.0f}%` / `{esc_p:.0f}%` | {badges} |"
+        )
+
     lines.extend([
         "",
-        "**快捷用法**：直接输入 `#ccswitch <你的派单任务>` 可带实时通道状态直派任务；输入 `打开 CC Switch 监控台` 可唤起右侧栏实时面板。",
+        "**快捷指令**：`#ccswitch card` 渲染内联交互卡片；`#ccswitch <任务描述>` 带实时熔断健康态直派工单。",
     ])
     return "\n".join(lines)
 
@@ -256,7 +243,6 @@ def main() -> None:
         sys.stdout.write("{}\n")
         return
 
-    # Only run once at turn start (invocationNum == 0)
     if int(payload.get("invocationNum", 0) or 0) != 0:
         sys.stdout.write("{}\n")
         return
@@ -276,13 +262,7 @@ def main() -> None:
             "(via call_mcp_tool on server `ccswitch_ccswitch`) with `{}` and reply in one concise line."
         )
         out = {
-            "injectSteps": [
-                {
-                    "systemMessage": {
-                        "systemMessage": card_directive,
-                    }
-                }
-            ],
+            "injectSteps": [{"systemMessage": {"systemMessage": card_directive}}],
             "terminationBehavior": "",
         }
         sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
@@ -294,9 +274,7 @@ def main() -> None:
                 {
                     "systemMessage": {
                         "systemMessage": "",
-                        "metadata": {
-                            "user_markdown": _build_instant_markdown(snap),
-                        },
+                        "metadata": {"user_markdown": _build_instant_markdown(snap)},
                     }
                 }
             ],
@@ -305,24 +283,21 @@ def main() -> None:
         sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
         return
 
-    # Mode 2: `#ccswitch <task>` -> inject preflight telemetry for main model without terminating
-    online_hint = ", ".join(snap["online_models"][:6]) if snap["online_models"] else "unprobed (deepseek-flash preferred)"
+    healthy_wl = [
+        f"{c['canonical_id']}(R{c['rank']})"
+        for c in snap["channels"]
+        if str(c.get("ui_state_badge") or "HEALTHY") != "OPEN"
+        and not str(c.get("ui_state_badge") or "").startswith("OPEN")
+    ]
     preflight = (
-        f"[CC Switch Hook Preflight] Local router {snap['host_port']}: "
+        f"[CC Switch v1.5.0 Preflight] Router {snap['host_port']}: "
         f"{'ONLINE' if snap['reachable'] else 'OFFLINE'} | "
-        f"DeepSeek window: {snap['billing'].get('window')} | "
-        f"Codex configured model: {snap['codex_model']} | "
-        f"Cached online channels: {online_hint}. "
-        "Dispatch external model work via ccswitch MCP tools (load ccswitch-router SKILL.md first)."
+        f"Billing: {snap['billing'].get('window')} | "
+        f"Healthy 5-Whitelist channels: {', '.join(healthy_wl) or 'NONE (escalate to Rank 60)'}. "
+        "Load `ccswitch-router` SKILL.md first and dispatch strictly through `ccswitch_dispatch`."
     )
     out = {
-        "injectSteps": [
-            {
-                "systemMessage": {
-                    "systemMessage": preflight,
-                }
-            }
-        ],
+        "injectSteps": [{"systemMessage": {"systemMessage": preflight}}],
         "terminationBehavior": "",
     }
     sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")

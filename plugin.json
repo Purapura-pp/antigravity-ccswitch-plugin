@@ -1,8 +1,8 @@
 {
   "name": "ccswitch",
   "displayName": "CC Switch Router",
-  "version": "1.4.0",
-  "description": "5-piece Antigravity Plugin Bundle (MCP + Skills + Rules + #ccswitch Zero-Token Hook + Dispatcher Subagent) connecting local CC Switch (127.0.0.1:15721) & Codex CLI with DeepSeek-V4.1-Flash G0-G3 KV prefix caching and dual-view Native MCP Apps.",
+  "version": "1.5.0",
+  "description": "5-piece Antigravity Plugin Bundle (v1.5.0) enforcing a strict 5-Model External Whitelist (deepseek-v4-flash, gpt-6.2-sol, gpt-6-astra, gpt-6.2-astra, gpt-6.3-astra), Two-Stage Monotonic Semantic SSE Watchdog, Dual-Layer Sliding-Window Circuit Breakers, Unidirectional Rank 10-60 Escalation, 4-Layer KV Prefix Caching, #ccswitch Zero-Token Ledger Hook, and Native MCP Apps.",
   "author": {
     "name": "Purapura-pp",
     "url": "https://github.com/Purapura-pp"
@@ -15,7 +15,7 @@
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "#ccswitch",
-    "为当前工程构建 Layer-2 冻结语料快照并并发派发 deepseek-flash 子代理审计工单",
-    "在对话内渲染 CC Switch 状态摘要卡并打开侧边栏监控台"
+    "使用 ccswitch_dispatch 调度 deepseek-v4-flash 对当前仓库执行带冻结语料快照的审计工单",
+    "在对话内渲染 CC Switch v1.5.0 五大白名单状态摘要卡并打开侧边栏监控台"
   ]
 }

@@ -52,5 +52,5 @@ cat > "${TARGET_DIR}/hooks.json" <<EOF
 }
 EOF
 
-echo "Installed CC Switch Router 5-piece plugin bundle (v1.4.0) to: ${TARGET_DIR}"
+echo "Installed CC Switch Router 5-piece plugin bundle (v1.5.0) to: ${TARGET_DIR}"
 echo "Using Python interpreter: ${PYTHON_BIN}"

@@ -1,54 +1,49 @@
 ---
 name: ccswitch-router
 description: >-
-  Invoke external models routed via the user's local CC Switch proxy (127.0.0.1:15721)
-  or local Codex CLI toolchain, dispatch DeepSeek-V4.1-Flash (`deepseek-flash`) sub-agents
-  with 4-layer frozen KV prefix pools and G0-G3 quantized reasoning gears, and render
-  dual-view Native MCP Apps ('CC Switch 监控台' aux_pane & 'CC Switch 状态摘要卡' inline card).
+  Invoke the 5 Whitelisted external models (`deepseek-v4-flash`, `gpt-6.2-sol`, `gpt-6-astra`,
+  `gpt-6.2-astra`, `gpt-6.3-astra`) via local CC Switch (127.0.0.1:15721) over Two-Stage Semantic
+  SSE with Rank 10-60 unidirectional escalation, 4-Layer frozen KV prefix pools, WarmPoolRegistry
+  G0-G3 gearbox, and dual-view Native MCP Apps ('CC Switch 监控台' & 'CC Switch 状态摘要卡').
 ---
 
-# CC Switch Router, DeepSeek-V4.1-Flash Gearbox & Native MCP Apps Skill (`v1.4.0`)
+# CC Switch Router, 5-Whitelist Unidirectional Escalation & 4-Layer KV Gearbox Skill (`v1.5.0`)
 
-Use the `ccswitch` MCP server tools (or delegate large multi-batch runs to the bundled
-`ccswitch-dispatcher` subagent via `invoke_subagent`) whenever querying models routed via
-CC Switch (`http://127.0.0.1:15721/v1`), dispatching `deepseek-flash` (`DeepSeek-V4.1-Flash`)
-sub-agents, or delegating tasks to local Codex CLI.
+Use the `ccswitch_ccswitch` MCP tools whenever dispatching work to external models on local CC Switch (`http://127.0.0.1:15721/v1`) or local Codex CLI.
 
-## Tool & Surface Selection Guide
+## 1. 5-Model Whitelist & Unified Rank Matrix (`Rank 10 – Rank 60`)
 
-1. **Dual-View Native MCP Apps (`SEP-1865` + `com.google.antigravity/ui`)**
-   - **`ccswitch_open_monitor`** (`aux_pane` + `global` entrypoints, `hideFloatingComposer: true`):
-     Opens or updates **「CC Switch 监控台」** in the right auxiliary side pane. Users can attach
-     any finished task card back to the chat composer as a Context Pill (`ui/update-model-context`)
-     or trigger main-agent post-mortems (`ui/message`).
-   - **`ccswitch_status_card`** (inline conversation MCP App `ui://ccswitch/card.html`):
-     Renders a compact `<300px` inline status card directly inside the chat stream showing router
-     connectivity, UTC 50% off-peak window, KV cache hit ratio progress bar, and a 1-click button
-     to open the side-pane monitor.
+External channels are physically locked to **5 Whitelisted Models** (any other model ID raises an immediate validation error; non-whitelist channels are hidden in the UI):
 
-2. **`ccswitch_corpus_snapshot`** (Layer-2 Cold-to-Hot Stratified Frozen Corpus & `Anchor-Then-Burst`)
-   - Call `action: "build"` (`prewarm: true` before multi-worker bursts) on a `workspace_dir`:
-     - **Tier 0 Cold** (docs, specs, headers, manifests) -> **Tier 1 Warm** (clean tracked code);
-     - **Git Dirty Isolation**: Modified working-tree files keep their clean `git show HEAD:<path>`
-       baseline frozen in Layer 2 while live edits are injected in Layer 3 `[LIVE_WORKING_TREE_OVERRIDES]`;
-     - **ViT Pixel Floor Audit**: Validates static reference images against `min_pixels = 295,936` (`~544x544`).
+| Rank | Model ID | Reasoning Effort Policy | Tactical Role & Watchdog (`TTFT` / `Idle`) |
+| :---: | :--- | :--- | :--- |
+| **Rank 10** | `deepseek-v4-flash` *(alias `deepseek-flash`)* | `G0`: `disabled` · `G1`: `"low"` · `G2`: **`"high"`** (locked `>=16K`) · `G3`: `"max"` | High-speed scout, `>=16K` shared KV corpus & `>=5`-step ReAct loops (`15s` / `45s` prewarm, `30s` idle). |
+| **Rank 20** | Antigravity `4 Hydrogen` / `Neon` (`Model="flash"`) | Host native (`neon_calibrated_rank = 20`) | Built-in low-latency upgrade **strictly for `Rank 10` multi-step (`>=5`) / vision handovers**. **Forbidden for `Rank >= 30`!** |
+| **Rank 30** | `gpt-6.2-sol` | `G0`: `"low"` · `G1`: `"medium"` · `G2`: **`"high"`** (strips `temp`/`top_p`/`"none"`) | 1–4 step patch synthesis, multi-file refactor & heterogeneous cross-review (`45s` / `30s`). |
+| **Rank 40** | `gpt-6-astra` | Locked **`"ultra"`** (auto-heals `400` -> `"max"`) | 3rd-tier flagship channel-fault backup for `Rank 30` (`75s` / `45s`). |
+| **Rank 50** | `gpt-6.2-astra` | Locked **`"ultra"`** (auto-heals `400` -> `"max"`) | 2nd-tier flagship backup for `Rank 40` (`75s` / `45s`). |
+| **Rank 55** | `gpt-6.3-astra` | Locked **`"ultra"`** (blocks `"persistent"`) | **Top external flagship & direct target when `Rank <= 30` escalates into Astra on capability faults** (`75s` / `45s`). |
+| **Rank 60** | Antigravity `Master Self` / `Argon` (`Model="pro"`) | Host native top tier | Ultimate arbiter after 2 external capability hops, `PAYLOAD_FATAL`, or all external `>= Rank` tripped. |
 
-3. **`ccswitch_dispatch_subagent`** (Master–Worker Sub-Agent Protocol + `G0~G3` Gearbox)
-   - Dispatches a single ticket (`objective`) or a parallel burst (`tickets: [...]` with automatic
-     Two-Phase `Anchor-Then-Burst` pre-warm barrier) and returns stripped high-density Result Envelopes
-     (`executive_summary`, `deliverables.unified_diff_path`, `evidence_anchors`, `telemetry.cache_hit_ratio`).
-   - **Frozen Layer-0 Tools + Runner `tool_allowlist`**: Canonical tool table (`list_directory`,
-     `search_code`, `read_file`, `git_diff_status`, `propose_patch`) stays frozen at Index 0 while
-     permissions are enforced locally by the Runner.
-   - **Quantized `G0~G3` Gearbox (`4.08x * E[K]` Multi-Step Cache Defense)**:
-     `G0` (`thinking=False`), `G1` (`effort="low"` / `25`), `G2` (`effort="high"` / `75`, default &
-     locked gear for shared frozen pools), `G3` (`effort="max"` / `100`, hard tasks & stall escalation).
+## 2. Two-Stage Cross-Host Handover Execution Protocol
 
-4. **`ccswitch_list_models`** / **`ccswitch_chat`** / **`ccswitch_panel`** / **`ccswitch_explore_codebase`** / **`ccswitch_codex_exec`**
-   - Single-turn chat, 2–5 model parallel panel, read-only codebase review, and local `codex exec`
-     (`permission_mode`: `"auto-review"` default, `"read-only"`, or `"workspace-write"`).
+Because an external MCP server cannot directly invoke Antigravity built-in models, execute returned Handover Envelopes strictly as follows:
 
-5. **`#ccswitch` Local Zero-Token `PreInvocation` Hook & `ccswitch-dispatcher` Subagent**
-   - Users typing `#ccswitch` (or `#ccswitch status` / `#ccswitch kv`) get a `<200ms` zero-token
-     local Markdown status card directly in chat; `#ccswitch <task>` injects live preflight telemetry.
-   - For multi-batch orchestration (>4 tickets), invoke the bundled `ccswitch-dispatcher` subagent.
+1. **`status == "ESCALATE_TO_ANTIGRAVITY_FAST_SUBAGENT"` (`Rank 20`)**:
+   - Call `invoke_subagent(TypeName="self", Model="flash", ...)` passing `resume_context` (`objective`, `verified_facts`, `failed_attempts_log`).
+   - If the host reports `flash` quota exhaustion or unavailability, re-call `ccswitch_dispatch` with `allow_host_rank20=False` and `resume_context=<envelope.resume_context>` to step upward into external `Rank 30+`.
+2. **`status == "ESCALATE_TO_ANTIGRAVITY_HIGH_SUBAGENT"` (`Rank 60`, `remaining_steps >= 3` or `heavy_context_output=True`)**:
+   - Call `invoke_subagent(TypeName="self", Model="pro", ...)` (or `"inherit"`).
+   - **Zero-Downgrade Rule**: If high-tier subagent quota is exhausted, **NEVER downgrade to `Model="flash"`**—immediately execute the remaining task yourself as **Master Self**.
+3. **`status == "ESCALATE_TO_MASTER_SELF"` (`Rank 60`, 1–2 steps remaining or `PAYLOAD_FATAL`)**:
+   - Finish the remaining patch/diagnosis directly in the main agent using `resume_context.verified_facts` and `evidence_anchors`.
+
+## 3. Tool Reference
+
+- **`ccswitch_dispatch`** *(compatible alias `ccswitch_dispatch_subagent`)*:
+  Accepts `requested_model`, `gear` (`AUTO|G0|G1|G2|G3`), `allow_host_rank20`, `resume_context`, `corpus_snapshot_id`, `execution_guard` (`tool_allowlist`, `max_react_steps=16`, `expected_steps`, `heavy_context_output`, `schedule_policy`), and `task_payload` (`objective`, `working_tree_overrides`, `acceptance_criteria`), or batch `tickets: [...]`.
+- **`ccswitch_corpus_snapshot`**:
+  `action: "build" | "prewarm" | "evaluate_compaction" | "list" | "delete" | "clear"`. Freezes 3-tier stratified Layer-2 snapshots (`Manuals/Headers -> Base Libs -> Business Src`) and checks LSM compaction (`remaining_tickets >= L_base / D`).
+- **`ccswitch_open_monitor`** & **`ccswitch_status_card`**:
+  Render the live v1.5.0 5-Whitelist + Host Takeover telemetry UI (`TTFT ms`, `KV Hit %`, `CoT Load %`, `Err %`, `Esc %`, `Saved USD`, and diagnostic capsules).
+- **`ccswitch_list_models`**, **`ccswitch_chat`**, **`ccswitch_panel`**, **`ccswitch_explore_codebase`**, **`ccswitch_codex_exec`**.

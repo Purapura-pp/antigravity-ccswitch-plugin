@@ -80,6 +80,6 @@ $HooksJsonPath = Join-Path $TargetDir "hooks.json"
 $HooksJsonContent = $HooksConfig | ConvertTo-Json -Depth 6
 [System.IO.File]::WriteAllText($HooksJsonPath, $HooksJsonContent + "`n", $Utf8NoBom)
 
-Write-Host "Installed CC Switch Router 5-piece plugin bundle (v1.4.0) to: $TargetDir" -ForegroundColor Green
+Write-Host "Installed CC Switch Router 5-piece plugin bundle (v1.5.0) to: $TargetDir" -ForegroundColor Green
 Write-Host "Using Python interpreter: $PythonExe"
 Write-Host "Restart 'ccswitch' in Antigravity (... -> MCP Servers) to apply updates."
