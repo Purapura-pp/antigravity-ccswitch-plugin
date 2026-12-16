@@ -50,6 +50,8 @@ PURE_STATUS_ARGS = {
     "channels",
     "models",
     "breakers",
+    "logs",
+    "log",
     "help",
     "?",
     "状态",
@@ -57,6 +59,7 @@ PURE_STATUS_ARGS = {
     "渠道",
     "监控",
     "熔断",
+    "日志",
 }
 
 
@@ -158,6 +161,7 @@ def _collect_local_snapshot() -> Dict[str, Any]:
     return {
         "host_port": f"{host}:{port}",
         "reachable": reachable,
+        "audit_log_path": str(ledger.get("audit_log_path") or ""),
         "billing": billing,
         "channels": channels,
         "kvs": kvs,
@@ -219,10 +223,20 @@ def _build_instant_markdown(snap: Dict[str, Any]) -> str:
         kvr = f"`{float(ch['kv_hit_ratio']) * 100:.1f}%`" if ch.get("kv_hit_ratio") is not None else "`-`"
         err_p = float(ch.get("weighted_error_rate") or 0.0) * 100.0
         esc_p = float(ch.get("passive_escalation_rate") or 0.0) * 100.0
-        badges = ", ".join(f"`{b}`" for b in (ch.get("diagnostic_badges") or [])) or "-"
+        diag_items = [f"`{b}`" for b in (ch.get("diagnostic_badges") or [])]
+        trip_r = str(ch.get("trip_reason") or "").strip()
+        last_f = str(ch.get("last_fault_code") or "").strip()
+        if trip_r and st_badge != "HEALTHY":
+            diag_items.insert(0, f"⚡`{trip_r}`")
+        elif last_f and err_p > 0:
+            diag_items.append(f"最近:`{last_f}`")
+        badges = ", ".join(diag_items) or "-"
         lines.append(
             f"| **{rk}** | `{cid}` | {icon} `{st_badge}` | `{eff}` | {ttft} | {kvr} | `{err_p:.0f}%` / `{esc_p:.0f}%` | {badges} |"
         )
+
+    if snap.get("audit_log_path"):
+        lines.extend(["", f"* **持久化审计日志 (JSONL)**：`{snap['audit_log_path']}`"])
 
     lines.extend([
         "",

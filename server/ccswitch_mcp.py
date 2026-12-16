@@ -35,6 +35,7 @@ SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 if SERVER_DIR not in sys.path:
     sys.path.insert(0, SERVER_DIR)
 
+from audit_logger import RotatingJsonlAuditLogger, resolve_default_audit_log_path  # noqa: E402
 from circuit_router import UnidirectionalRouter  # noqa: E402
 from deepseek_scheduler import (  # noqa: E402
     ALL_FROZEN_TOOL_NAMES,
@@ -124,6 +125,8 @@ def _resolve_runtime_ledger_paths() -> List[str]:
 
 STATE_FILE_PATH = _resolve_state_file_path()
 RUNTIME_LEDGER_PATHS = _resolve_runtime_ledger_paths()
+AUDIT_LOG_PATH = resolve_default_audit_log_path(_resolve_data_dir())
+AUDIT_LOGGER = RotatingJsonlAuditLogger(AUDIT_LOG_PATH)
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -157,6 +160,41 @@ SENSITIVE_FILE_PATTERNS = (
 PROFILE_STORE = ChannelProfileStore()
 ROUTER = UnidirectionalRouter()
 WARM_REGISTRY = WarmPoolRegistry(ttl_seconds=300.0)
+
+
+def _on_breaker_transition(ev: Dict[str, Any]) -> None:
+    ch = str(ev.get("channel") or "")
+    prev_s = str(ev.get("prev_state") or "")
+    new_s = str(ev.get("new_state") or "")
+    reason = str(ev.get("reason") or "")
+    cd = float(ev.get("cooldown_s") or 0.0)
+    err_pct = round(float(ev.get("weighted_error_rate") or 0.0) * 100.0, 1)
+    samples = ev.get("window_samples") or []
+    sample_txt = ", ".join(
+        ("OK" if float(s.get("weight") or 0) == 0 else f"{s.get('code')}({s.get('weight')})")
+        for s in samples[-6:]
+    )
+    if new_s == "OPEN":
+        msg = (
+            f"⚡ [{ch}] 熔断触发 {prev_s} -> OPEN (冷却 {cd:.0f}s | 原因: {reason} | "
+            f"滑窗错误率={err_pct}% | 样本=[{sample_txt}])"
+        )
+    elif new_s == "HALF_OPEN":
+        msg = f"🔍 [{ch}] 冷却期满 OPEN -> HALF_OPEN (放行单飞探路请求)"
+    elif ch == "ALL_CHANNELS":
+        msg = "🔄 手动重置全部五大白名单通道熔断器 -> CLOSED (HEALTHY)"
+    else:
+        msg = f"✅ [{ch}] 单飞探路成功 {prev_s} -> CLOSED (熔断解除，滑窗清零)"
+    AUDIT_LOGGER.record(
+        category="BREAKER",
+        event_type="breaker_state_transition",
+        channel=ch,
+        summary=msg,
+        details=ev,
+    )
+
+
+ROUTER.set_transition_callback(_on_breaker_transition)
 
 
 def _is_sensitive_filename(filename: str) -> bool:
@@ -311,6 +349,9 @@ def _compute_whitelist_channel_cards(
             badges.append("QUALITY-DEGRADED")
         if prof.get("relay_rejects_ultra"):
             badges.append("ULTRA->MAX FALLBACK")
+        exempt_cnt = int(brk.get("exempted_heavy_cot_count") or 0)
+        if exempt_cnt > 0:
+            badges.append(f"COT-EXEMPT x{exempt_cnt}")
 
         ttft_ms = prof.get("last_ttft_ms")
         if ttft_ms is None and p_info.get("ttft_ms") is not None:
@@ -334,6 +375,11 @@ def _compute_whitelist_channel_cards(
             "cooldown_remaining_s": brk["cooldown_remaining_s"],
             "weighted_error_rate": brk["weighted_error_rate"],
             "passive_escalation_rate": brk["passive_escalation_rate"],
+            "window_sample_count": brk.get("window_sample_count", 0),
+            "consecutive_hard_errors": brk.get("consecutive_hard_errors", 0),
+            "window_samples": brk.get("window_samples") or [],
+            "trip_reason": brk.get("trip_reason") or "",
+            "exempted_heavy_cot_count": exempt_cnt,
             "kv_hit_ratio": kv_ratio,
             "kv_hit_tokens": st["hit"],
             "kv_miss_tokens": st["miss"],
@@ -345,6 +391,7 @@ def _compute_whitelist_channel_cards(
             "total_calls": brk["total_calls"],
             "total_tickets": brk["total_tickets"],
             "last_fault_code": brk["last_fault_code"],
+            "last_fault_detail": brk.get("last_fault_detail") or "",
         })
     return cards
 
@@ -647,6 +694,10 @@ class LiveTaskTracker:
                 "done": done_count,
                 "error": error_count,
             },
+            "audit_log_path": AUDIT_LOGGER.log_path,
+            "audit_log_uri": _path_to_file_uri(AUDIT_LOGGER.log_path),
+            "audit_event_count": AUDIT_LOGGER.total_buffered(),
+            "audit_events": AUDIT_LOGGER.tail_recent(80),
             "channel_probe": probe,
             "tasks": tasks_list,
             "server_time": now,
@@ -666,6 +717,7 @@ def _sync_runtime_state_atomic(base_url: str = DEFAULT_BASE_URL) -> None:
         "version": SERVER_VERSION,
         "updated_at": time.time(),
         "base_url": base_url,
+        "audit_log_path": AUDIT_LOGGER.log_path,
         "billing_window": snap["billing_window"],
         "whitelist_channels": snap["whitelist_channels"],
         "host_takeover_card": snap["host_takeover_card"],
@@ -980,6 +1032,19 @@ def _run_full_channel_probe(base_url: str) -> Dict[str, Any]:
         "blocked_models": blocked_models,
     }
     TRACKER.set_channel_probe(summary)
+    AUDIT_LOGGER.record(
+        category="PROBE",
+        event_type="whitelist_g0_probe",
+        summary=(
+            f"G0 五通道测活完成: 在线 {len(online)}/{len(WHITELIST_SPECS)} "
+            f"({', '.join(online) if online else '无在线通道'})"
+        ),
+        details={
+            "online_models": online,
+            "ttft_by_channel": {p["canonical_id"]: p.get("ttft_ms") for p in probes},
+            "errors": {p["canonical_id"]: p.get("error") for p in probes if p.get("error")},
+        },
+    )
     _sync_runtime_state_atomic(base_url)
     return summary
 
@@ -1085,7 +1150,9 @@ def _call_model_sse(
             elif g_exp == "G2":
                 advisory_eff = "high"
             elif g_exp == "G3":
-                advisory_eff = None  # Keep business-locked "ultra" -> "max"
+                # In multi-model parallel panels, cap slower Rank-40 `gpt-6-astra` to "high"
+                # while keeping `6.2-astra` / `6.3-astra` and all dispatch tickets at full MAX.
+                advisory_eff = "high" if (advisory_mode == "panel" and cur_spec.canonical_id == "gpt-6-astra") else None
             else:
                 # Default AUTO for single-turn advisory chat/panel: "medium" streams 5,000+ chars cleanly
                 # on parallel panels / heavy essays while "high" matches Codex config on concise chats.
@@ -1110,9 +1177,30 @@ def _call_model_sse(
             advisory_effort_override=advisory_eff,
         )
 
+        for note in sse_res.self_healed_notes:
+            if not note.startswith("preset_"):
+                AUDIT_LOGGER.record(
+                    category="SELF_HEAL",
+                    event_type="dialect_or_wire_self_heal",
+                    channel=cur_spec.canonical_id,
+                    summary=f"[{cur_spec.canonical_id}] 自动方言/协议自愈: {note} (端点={audit_meta.get('wire_endpoint')}, 档位={audit_meta.get('effective_effort')})",
+                    details={
+                        "note": note,
+                        "wire_endpoint": audit_meta.get("wire_endpoint"),
+                        "effective_effort": audit_meta.get("effective_effort"),
+                    },
+                )
+
         ROUTER.record_call_fault(cur_spec.canonical_id, sse_res.fault, is_probe=sel.is_half_open_probe)
 
         if sse_res.fault.bucket == "PAYLOAD_FATAL":
+            AUDIT_LOGGER.record(
+                category="FAULT",
+                event_type="payload_fatal_abort",
+                channel=cur_spec.canonical_id,
+                summary=f"[{cur_spec.canonical_id}] 载荷硬错误免熔断直交宿主 (weight=0.0): {sse_res.fault.reason_code}",
+                details={"fault_code": sse_res.fault.reason_code, "detail": sse_res.fault.detail[:240], "weight": 0.0},
+            )
             handover = ROUTER.select_for_payload_fatal(remaining_steps=1, detail=sse_res.fault.detail)
             _sync_runtime_state_atomic(base_url)
             return {
@@ -1125,7 +1213,60 @@ def _call_model_sse(
                 "error": f"PAYLOAD_FATAL: {sse_res.fault.detail}",
             }
 
+        if sse_res.fault.bucket == "TICKET_SEMANTIC_FAULT":
+            AUDIT_LOGGER.record(
+                category="FAULT",
+                event_type="heavy_cot_deadline_exempted",
+                channel=cur_spec.canonical_id,
+                summary=(
+                    f"[{cur_spec.canonical_id}] 重度思考超单次时限 {soft_total_deadline_s}s 免熔断保护 "
+                    f"(TTFT={sse_res.ttft_ms}ms, 通道存活 HTTP 200, 错误权重=0.0)"
+                ),
+                details={
+                    "fault_code": sse_res.fault.reason_code,
+                    "weight": 0.0,
+                    "ttft_ms": sse_res.ttft_ms,
+                    "elapsed_ms": sse_res.elapsed_ms,
+                    "effective_effort": audit_meta.get("effective_effort"),
+                    "wire_endpoint": audit_meta.get("wire_endpoint"),
+                    "detail": sse_res.fault.detail[:240],
+                },
+            )
+            excluded.add(cur_spec.canonical_id)
+            escalation_reasons.append(f"{cur_spec.canonical_id}:{sse_res.fault.reason_code}(breaker_exempt_weight=0.0)")
+            if not allow_escalation:
+                _sync_runtime_state_atomic(base_url)
+                return {
+                    "ok": False,
+                    "status": "HEAVY_COT_DEADLINE_EXEMPTED",
+                    "requested_model": init_spec.canonical_id,
+                    "final_model": init_spec.canonical_id,
+                    "initial_rank": init_spec.rank,
+                    "final_rank": init_spec.rank,
+                    "escalation_reasons": escalation_reasons,
+                    "error": f"{sse_res.fault.reason_code}: {sse_res.fault.detail}",
+                }
+            continue
+
         if sse_res.fault.bucket == "CHANNEL_FAULT":
+            AUDIT_LOGGER.record(
+                category="FAULT",
+                event_type="channel_fault",
+                channel=cur_spec.canonical_id,
+                summary=(
+                    f"[{cur_spec.canonical_id}] 通道故障 {sse_res.fault.reason_code} "
+                    f"(weight={sse_res.fault.weight}, HTTP={sse_res.http_status}, 耗时={round(sse_res.elapsed_ms/1000.0, 1)}s)"
+                ),
+                details={
+                    "fault_code": sse_res.fault.reason_code,
+                    "weight": sse_res.fault.weight,
+                    "http_status": sse_res.http_status,
+                    "ttft_ms": sse_res.ttft_ms,
+                    "elapsed_ms": sse_res.elapsed_ms,
+                    "wire_endpoint": audit_meta.get("wire_endpoint"),
+                    "detail": sse_res.fault.detail[:240],
+                },
+            )
             excluded.add(cur_spec.canonical_id)
             escalation_reasons.append(f"{cur_spec.canonical_id}:{sse_res.fault.reason_code}({sse_res.fault.detail[:120]})")
             if not allow_escalation:
@@ -1162,6 +1303,27 @@ def _call_model_sse(
         if sse_res.self_healed_notes:
             kv_tel["self_healed_notes"] = sse_res.self_healed_notes
 
+        AUDIT_LOGGER.record(
+            category="CALL_OK",
+            event_type="sse_call_completed",
+            channel=cur_spec.canonical_id,
+            summary=(
+                f"[{cur_spec.canonical_id}] 完成 ({advisory_mode}, 档位={audit_meta.get('effective_effort')}, "
+                f"TTFT={sse_res.ttft_ms}ms, 耗时={round(sse_res.elapsed_ms/1000.0, 1)}s, "
+                f"KV命中={round(float(kv_tel.get('cache_hit_ratio') or 0)*100, 1)}%)"
+            ),
+            details={
+                "mode": advisory_mode,
+                "wire_endpoint": audit_meta.get("wire_endpoint"),
+                "effective_effort": audit_meta.get("effective_effort"),
+                "ttft_ms": sse_res.ttft_ms,
+                "elapsed_ms": sse_res.elapsed_ms,
+                "kv_hit_ratio": kv_tel.get("cache_hit_ratio"),
+                "reasoning_tokens": kv_tel.get("reasoning_tokens"),
+                "output_tokens": kv_tel.get("total_output_tokens"),
+                "escalated_from": init_spec.canonical_id if cur_spec.canonical_id != init_spec.canonical_id else "",
+            },
+        )
         _sync_runtime_state_atomic(base_url)
         return {
             "ok": True,
@@ -1352,6 +1514,7 @@ def _run_explore_loop(
         max_output_tokens=max_tokens,
         group_label="自主翻阅代理",
         on_state_change_cb=lambda: _sync_runtime_state_atomic(base_url),
+        audit_logger=AUDIT_LOGGER,
     )
     if not envelope.get("ok"):
         return envelope
@@ -1785,7 +1948,14 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "clear_finished", "probe_channels", "clear_corpus_pools", "reset_breakers"],
+                    "enum": [
+                        "status",
+                        "clear_finished",
+                        "probe_channels",
+                        "clear_corpus_pools",
+                        "reset_breakers",
+                        "clear_audit_logs",
+                    ],
                 },
                 "base_url": {"type": "string"},
             },
@@ -2074,6 +2244,7 @@ def _execute_dispatch_tool(args: Dict[str, Any], base_url: str) -> Dict[str, Any
             schedule_policy=sched_policy,
             auto_escalate_on_stall=bool(args.get("auto_escalate_on_stall", True)),
             on_state_change_cb=lambda: _sync_runtime_state_atomic(base_url),
+            audit_logger=AUDIT_LOGGER,
         )
         non_err_statuses = {
             "PASS",
@@ -2164,6 +2335,7 @@ def _execute_dispatch_tool(args: Dict[str, Any], base_url: str) -> Dict[str, Any
             auto_escalate_on_stall=bool(args.get("auto_escalate_on_stall", True)),
             group_label=batch_label,
             on_state_change_cb=lambda: _sync_runtime_state_atomic(base_url),
+            audit_logger=AUDIT_LOGGER,
         )
 
     envelopes: List[Dict[str, Any]] = []
@@ -2252,6 +2424,8 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             CORPUS_MGR.clear_all()
         elif action == "reset_breakers":
             ROUTER.reset_all()
+        elif action == "clear_audit_logs":
+            AUDIT_LOGGER.clear_log()
         snap = TRACKER.snapshot(base_url)
         _sync_runtime_state_atomic(base_url)
         return {

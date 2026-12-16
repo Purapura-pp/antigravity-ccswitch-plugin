@@ -89,6 +89,7 @@ class ChannelCircuitBreaker:
     ) -> None:
         self.spec = spec
         self._clock = clock_fn
+        self._transition_cb: Optional[Callable[[Dict[str, Any]], None]] = None
         self.state: BreakerStateLiteral = "CLOSED"
         self.samples: Deque[WindowSample] = deque()
         self.consecutive_hard_errors: int = 0
@@ -102,8 +103,35 @@ class ChannelCircuitBreaker:
         self.total_faults: int = 0
         self.total_tickets: int = 0
         self.total_escalated_tickets: int = 0
+        self.exempted_heavy_cot_count: int = 0
         self.last_fault_code: str = ""
         self.last_fault_detail: str = ""
+
+    def _emit_transition(self, prev_state: str, new_state: str, reason: str, cooldown_s: float = 0.0) -> None:
+        cb = self._transition_cb
+        if cb is None:
+            return
+        err_r = (
+            round(sum(s.weight for s in self.samples) / float(len(self.samples)), 4)
+            if self.samples
+            else 0.0
+        )
+        payload = {
+            "channel": self.spec.canonical_id,
+            "rank": self.spec.rank,
+            "prev_state": prev_state,
+            "new_state": new_state,
+            "reason": reason,
+            "cooldown_s": round(cooldown_s, 1),
+            "backoff_step": self.backoff_step,
+            "weighted_error_rate": err_r,
+            "consecutive_hard_errors": self.consecutive_hard_errors,
+            "window_samples": [{"weight": s.weight, "code": s.reason_code} for s in self.samples],
+        }
+        try:
+            cb(payload)
+        except Exception:
+            pass
 
     def _prune_window(self, now_mono: float) -> None:
         cutoff = now_mono - self.spec.window_seconds
@@ -131,6 +159,7 @@ class ChannelCircuitBreaker:
         return max(0.0, self.open_until_mono - now)
 
     def _trip_open(self, now_mono: float, reason: str, increment_backoff: bool = False) -> None:
+        prev = self.state
         if increment_backoff:
             self.backoff_step += 1
         cooldown = min(
@@ -141,6 +170,7 @@ class ChannelCircuitBreaker:
         self.probe_in_flight = False
         self.open_until_mono = now_mono + cooldown
         self.trip_reason = reason
+        self._emit_transition(prev, "OPEN", reason, cooldown)
 
     def try_acquire(self, now_mono: Optional[float] = None) -> Tuple[bool, bool]:
         """
@@ -157,6 +187,7 @@ class ChannelCircuitBreaker:
             # Cooldown expired -> transition to HALF_OPEN and grant single-flight probe token!
             self.state = "HALF_OPEN"
             self.probe_in_flight = True
+            self._emit_transition("OPEN", "HALF_OPEN", "cooldown_expired_single_flight_probe", 0.0)
             return True, True
 
         # HALF_OPEN: strictly single-flight!
@@ -195,6 +226,8 @@ class ChannelCircuitBreaker:
             return
 
         if fault.bucket == "TICKET_SEMANTIC_FAULT":
+            if fault.reason_code == "heavy_cot_deadline_exceeded":
+                self.exempted_heavy_cot_count += 1
             if is_probe and self.state == "HALF_OPEN":
                 self.probe_in_flight = False
             return
@@ -206,6 +239,7 @@ class ChannelCircuitBreaker:
             self.consecutive_hard_errors = 0
             if is_probe or self.state == "HALF_OPEN":
                 # Single-flight probe succeeded -> full recovery to CLOSED!
+                prev = self.state
                 self.state = "CLOSED"
                 self.probe_in_flight = False
                 self.backoff_step = 0
@@ -214,6 +248,7 @@ class ChannelCircuitBreaker:
                 self.quality_degraded = False
                 self.samples.clear()
                 self.ticket_escalation_window.clear()
+                self._emit_transition(prev, "CLOSED", "half_open_probe_succeeded", 0.0)
             else:
                 self.samples.append(WindowSample(now, 0.0, False, "ok"))
                 self._prune_window(now)
@@ -316,8 +351,10 @@ class ChannelCircuitBreaker:
             "total_faults": self.total_faults,
             "total_tickets": self.total_tickets,
             "total_escalated_tickets": self.total_escalated_tickets,
+            "exempted_heavy_cot_count": self.exempted_heavy_cot_count,
             "last_fault_code": self.last_fault_code,
             "last_fault_detail": self.last_fault_detail,
+            "window_samples": [{"weight": s.weight, "code": s.reason_code} for s in self.samples],
         }
 
 
@@ -345,6 +382,7 @@ class UnidirectionalRouter:
     def __init__(self, clock_fn: Callable[[], float] = time.monotonic) -> None:
         self._lock = threading.Lock()
         self._clock = clock_fn
+        self._transition_cb: Optional[Callable[[Dict[str, Any]], None]] = None
         # PRD Section 2.3: Neon conservatively locked at Rank 20 until hardware/bit-op benchmark passes
         self.neon_calibrated_rank: int = RANK_HOST_FAST
         self.neon_benchmark_passed: bool = False
@@ -361,16 +399,42 @@ class UnidirectionalRouter:
             "payload_fatal_aborts": 0,
         }
 
-    def reset_all(self) -> None:
+    def set_transition_callback(self, cb: Optional[Callable[[Dict[str, Any]], None]]) -> None:
         with self._lock:
+            self._transition_cb = cb
+            for brk in self._breakers.values():
+                brk._transition_cb = cb
+
+    def reset_all(self) -> None:
+        cb_ref: Optional[Callable[[Dict[str, Any]], None]] = None
+        with self._lock:
+            cb_ref = self._transition_cb
             self.neon_calibrated_rank = RANK_HOST_FAST
             self.neon_benchmark_passed = False
             self._breakers = {
                 s.canonical_id: ChannelCircuitBreaker(s, clock_fn=self._clock)
                 for s in WHITELIST_SPECS
             }
+            for brk in self._breakers.values():
+                brk._transition_cb = cb_ref
             for k in self.host_takeover_stats:
                 self.host_takeover_stats[k] = 0
+        if cb_ref is not None:
+            try:
+                cb_ref({
+                    "channel": "ALL_CHANNELS",
+                    "rank": 0,
+                    "prev_state": "ANY",
+                    "new_state": "CLOSED",
+                    "reason": "manual_reset_all_breakers",
+                    "cooldown_s": 0.0,
+                    "backoff_step": 0,
+                    "weighted_error_rate": 0.0,
+                    "consecutive_hard_errors": 0,
+                    "window_samples": [],
+                })
+            except Exception:
+                pass
 
     def calibrate_neon_rank(self, target_rank: int, benchmark_passed: bool = False) -> int:
         with self._lock:

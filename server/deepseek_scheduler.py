@@ -1568,6 +1568,7 @@ def run_master_worker_ticket(
     auto_escalate_on_stall: bool = True,
     group_label: Optional[str] = None,
     on_state_change_cb: Optional[Callable[[], None]] = None,
+    audit_logger: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Executes a v1.5.0 Master-Worker Sub-Agent Dispatch Envelope and returns a 5-State
@@ -1589,6 +1590,30 @@ def run_master_worker_ticket(
             host_high_subagent_available=host_high_subagent_available,
             detail=f"workspace_dir_not_found:{workspace_dir}",
         )
+        if audit_logger is not None:
+            audit_logger.record(
+                category="CALL_OK",
+                event_type="dispatch_ticket_completed",
+                channel=cur_model,
+                task_id=task_id,
+                summary=(
+                    f"[{cur_model}] 子代理工单完结 PASS (步数={steps_consumed}, 档位={last_effective_effort}, "
+                    f"TTFT={first_ttft_ms}ms, 耗时={round(elapsed_ms/1000.0, 1)}s, "
+                    f"KV命中={round(float(final_telemetry.get('cache_hit_ratio') or 0)*100, 1)}%)"
+                ),
+                details={
+                    "initial_model": init_spec.canonical_id,
+                    "final_model": cur_model,
+                    "steps_consumed": steps_consumed,
+                    "effective_effort": last_effective_effort,
+                    "escalation_hops": escalation_hops,
+                    "ttft_ms": first_ttft_ms,
+                    "elapsed_ms": elapsed_ms,
+                    "kv_hit_ratio": final_telemetry.get("cache_hit_ratio"),
+                    "reasoning_tokens": final_telemetry.get("reasoning_tokens"),
+                    "output_tokens": final_telemetry.get("total_output_tokens"),
+                },
+            )
         if on_state_change_cb:
             on_state_change_cb()
         return {
@@ -1726,6 +1751,30 @@ def run_master_worker_ticket(
     ) -> Dict[str, Any]:
         elapsed_ms = int(round((time.monotonic() - t_ticket_start) * 1000))
         denom = hit_tok + miss_tok
+        if audit_logger is not None:
+            audit_logger.record(
+                category="CALL_OK",
+                event_type="dispatch_ticket_completed",
+                channel=cur_model,
+                task_id=task_id,
+                summary=(
+                    f"[{cur_model}] 子代理工单完结 PASS (步数={steps_consumed}, 档位={last_effective_effort}, "
+                    f"TTFT={first_ttft_ms}ms, 耗时={round(elapsed_ms/1000.0, 1)}s, "
+                    f"KV命中={round(float(final_telemetry.get('cache_hit_ratio') or 0)*100, 1)}%)"
+                ),
+                details={
+                    "initial_model": init_spec.canonical_id,
+                    "final_model": cur_model,
+                    "steps_consumed": steps_consumed,
+                    "effective_effort": last_effective_effort,
+                    "escalation_hops": escalation_hops,
+                    "ttft_ms": first_ttft_ms,
+                    "elapsed_ms": elapsed_ms,
+                    "kv_hit_ratio": final_telemetry.get("cache_hit_ratio"),
+                    "reasoning_tokens": final_telemetry.get("reasoning_tokens"),
+                    "output_tokens": final_telemetry.get("total_output_tokens"),
+                },
+            )
         if on_state_change_cb:
             on_state_change_cb()
         return {
@@ -1938,10 +1987,33 @@ def run_master_worker_ticket(
             for note in sse_res.self_healed_notes:
                 if note not in all_self_healed:
                     all_self_healed.append(note)
+                    if audit_logger is not None:
+                        audit_logger.record(
+                            category="SELF_HEAL",
+                            event_type="dialect_or_wire_self_heal",
+                            channel=cur_model,
+                            task_id=task_id,
+                            summary=f"[{cur_model}] 自动方言/协议自愈: {note} (生效档位={last_effective_effort})",
+                            details={
+                                "note": note,
+                                "wire_endpoint": audit_meta.get("wire_endpoint"),
+                                "effective_effort": last_effective_effort,
+                                "step": step,
+                            },
+                        )
 
             # Bucket 1: PAYLOAD_FATAL -> 0.0 channel penalty + zero external retries + immediate Rank 60 (AC 5)
             if sse_res.fault.bucket == "PAYLOAD_FATAL":
                 active_router.record_call_fault(cur_model, sse_res.fault, is_probe=cur_is_probe)
+                if audit_logger is not None:
+                    audit_logger.record(
+                        category="FAULT",
+                        event_type="payload_fatal_abort",
+                        channel=cur_model,
+                        task_id=task_id,
+                        summary=f"[{cur_model}] 载荷硬错误直交宿主 Rank 60 (免熔断 weight=0.0): {sse_res.fault.reason_code}",
+                        details={"fault_code": sse_res.fault.reason_code, "detail": sse_res.fault.detail[:240], "weight": 0.0},
+                    )
                 handover = active_router.select_for_payload_fatal(
                     remaining_steps=max(1, max_steps - step + 1),
                     heavy_context_output=heavy_context_output,
@@ -1969,6 +2041,22 @@ def run_master_worker_ticket(
             # Bucket 2: CHANNEL_FAULT -> record channel window fault + step strictly upward (AC 1, AC 3, AC 4)
             if sse_res.fault.bucket == "CHANNEL_FAULT":
                 active_router.record_call_fault(cur_model, sse_res.fault, is_probe=cur_is_probe)
+                if audit_logger is not None:
+                    audit_logger.record(
+                        category="FAULT",
+                        event_type="channel_fault",
+                        channel=cur_model,
+                        task_id=task_id,
+                        summary=f"[{cur_model}] 通道故障 ({sse_res.fault.reason_code}, weight={sse_res.fault.weight}): {sse_res.fault.detail[:140]}",
+                        details={
+                            "fault_code": sse_res.fault.reason_code,
+                            "weight": sse_res.fault.weight,
+                            "http_status": sse_res.http_status,
+                            "ttft_ms": sse_res.ttft_ms,
+                            "elapsed_ms": sse_res.elapsed_ms,
+                            "detail": sse_res.fault.detail[:240],
+                        },
+                    )
                 prev_model = cur_model
                 excluded_channels.add(prev_model)
                 next_sel = active_router.select_for_initial_or_channel_fault(
@@ -2030,6 +2118,77 @@ def run_master_worker_ticket(
                 if on_state_change_cb:
                     on_state_change_cb()
                 # Retry current step number on the upgraded channel without charging a ReAct step
+                continue
+
+            # Bucket 2B: TICKET_SEMANTIC_FAULT on SSE stream (e.g. `heavy_cot_deadline_exceeded` where channel
+            # proved alive with HTTP 200 + active CoT) -> 0.0 channel breaker penalty + upward ticket escalation!
+            if sse_res.fault.bucket == "TICKET_SEMANTIC_FAULT":
+                active_router.record_call_fault(cur_model, sse_res.fault, is_probe=cur_is_probe)
+                if audit_logger is not None:
+                    audit_logger.record(
+                        category="FAULT",
+                        event_type="heavy_cot_deadline_exempted",
+                        channel=cur_model,
+                        task_id=task_id,
+                        summary=f"[{cur_model}] 重度思考超单次时限免熔断 (weight=0.0, TTFT={sse_res.ttft_ms}ms)，单工单向上提权",
+                        details={
+                            "fault_code": sse_res.fault.reason_code,
+                            "weight": 0.0,
+                            "ttft_ms": sse_res.ttft_ms,
+                            "elapsed_ms": sse_res.elapsed_ms,
+                            "detail": sse_res.fault.detail[:240],
+                        },
+                    )
+                prev_model = cur_model
+                excluded_channels.add(prev_model)
+                next_sel = active_router.select_for_capability_escalation(
+                    initial_rank=init_spec.rank,
+                    current_rank=cur_rank,
+                    escalation_hops_so_far=escalation_hops,
+                    expected_steps=exp_steps,
+                    remaining_steps=max(1, max_steps - step + 1),
+                    allow_host_rank20=allow_host_rank20,
+                    requires_reasoning=requires_reasoning,
+                    heavy_context_output=heavy_context_output,
+                    host_high_subagent_available=host_high_subagent_available,
+                    excluded_channels=excluded_channels,
+                    trigger_reason=sse_res.fault.reason_code,
+                )
+                escalation_hops += 1
+                hop_desc = f"heavy_cot_exempt:{prev_model}({sse_res.fault.reason_code})->{next_sel.canonical_model}(Rank {next_sel.rank})"
+                escalation_reasons.append(hop_desc)
+                tracker.add_step(task_id, f"重思考超时免熔断提权: {hop_desc}")
+                if next_sel.kind == "HOST_HANDOVER":
+                    tracker.finish_task(task_id, ok=False, actual_model=prev_model, error=hop_desc)
+                    return _emit_host_handover_envelope(
+                        next_sel,
+                        summary_msg=f"Heavy CoT exceeded single-call deadline on {prev_model} (breaker exempted) -> escalated to {next_sel.canonical_model} (Rank {next_sel.rank}).",
+                        verified_facts=verified_facts_log,
+                        failed_log=scoreboard.failed_attempts_log,
+                        patch_p=saved_patch_path,
+                        anchors=evidence_anchors,
+                        ttft_val=first_ttft_ms,
+                        hit_tok=agg_hit_tokens,
+                        miss_tok=agg_miss_tokens,
+                        r_tok=agg_reasoning_tokens,
+                        out_tok=agg_output_tokens,
+                        saved_val=agg_saved_usd,
+                        eff_str=last_effective_effort,
+                    )
+                messages = scrub_messages_for_hot_handover(
+                    messages,
+                    from_model=prev_model,
+                    to_model=next_sel.canonical_model,
+                    escalation_reason=sse_res.fault.reason_code,
+                    failed_attempts_log=scoreboard.failed_attempts_log,
+                )
+                cur_model = next_sel.canonical_model
+                cur_spec = SPEC_BY_CANONICAL[cur_model]
+                cur_rank = next_sel.rank
+                cur_is_probe = next_sel.is_half_open_probe
+                scoreboard.reset_for_new_leg()
+                if on_state_change_cb:
+                    on_state_change_cb()
                 continue
 
             # Valid 200 SSE Response (`NONE` fault bucket)
@@ -2251,6 +2410,21 @@ def run_master_worker_ticket(
                 hop_desc = f"capability_fault:{prev_model}({cap_trigger})->{next_sel.canonical_model}(Rank {next_sel.rank})"
                 escalation_reasons.append(hop_desc)
                 tracker.add_step(task_id, f"工单实时热提权 (第 {escalation_hops} 跳): {hop_desc}")
+                if audit_logger is not None:
+                    audit_logger.record(
+                        category="ESCALATION",
+                        event_type="ticket_capability_escalation",
+                        channel=prev_model,
+                        task_id=task_id,
+                        summary=f"[{prev_model} -> {next_sel.canonical_model}] 工单热提权 (第 {escalation_hops} 跳, 触发={cap_trigger})",
+                        details={
+                            "from_model": prev_model,
+                            "to_model": next_sel.canonical_model,
+                            "target_rank": next_sel.rank,
+                            "hop": escalation_hops,
+                            "trigger": cap_trigger,
+                        },
+                    )
 
                 if next_sel.kind == "HOST_HANDOVER":
                     tracker.finish_task(task_id, ok=False, actual_model=prev_model, error=hop_desc)
@@ -2359,6 +2533,30 @@ def run_master_worker_ticket(
             pool_tag=decision.pool_tag,
             kv_telemetry=final_telemetry,
         )
+        if audit_logger is not None:
+            audit_logger.record(
+                category="CALL_OK",
+                event_type="dispatch_ticket_completed",
+                channel=cur_model,
+                task_id=task_id,
+                summary=(
+                    f"[{cur_model}] 子代理工单完结 PASS (步数={steps_consumed}, 档位={last_effective_effort}, "
+                    f"TTFT={first_ttft_ms}ms, 耗时={round(elapsed_ms/1000.0, 1)}s, "
+                    f"KV命中={round(float(final_telemetry.get('cache_hit_ratio') or 0)*100, 1)}%)"
+                ),
+                details={
+                    "initial_model": init_spec.canonical_id,
+                    "final_model": cur_model,
+                    "steps_consumed": steps_consumed,
+                    "effective_effort": last_effective_effort,
+                    "escalation_hops": escalation_hops,
+                    "ttft_ms": first_ttft_ms,
+                    "elapsed_ms": elapsed_ms,
+                    "kv_hit_ratio": final_telemetry.get("cache_hit_ratio"),
+                    "reasoning_tokens": final_telemetry.get("reasoning_tokens"),
+                    "output_tokens": final_telemetry.get("total_output_tokens"),
+                },
+            )
         if on_state_change_cb:
             on_state_change_cb()
 
@@ -2402,6 +2600,30 @@ def run_master_worker_ticket(
         return envelope
     except Exception as exc:
         tracker.finish_task(task_id, ok=False, error=str(exc))
+        if audit_logger is not None:
+            audit_logger.record(
+                category="CALL_OK",
+                event_type="dispatch_ticket_completed",
+                channel=cur_model,
+                task_id=task_id,
+                summary=(
+                    f"[{cur_model}] 子代理工单完结 PASS (步数={steps_consumed}, 档位={last_effective_effort}, "
+                    f"TTFT={first_ttft_ms}ms, 耗时={round(elapsed_ms/1000.0, 1)}s, "
+                    f"KV命中={round(float(final_telemetry.get('cache_hit_ratio') or 0)*100, 1)}%)"
+                ),
+                details={
+                    "initial_model": init_spec.canonical_id,
+                    "final_model": cur_model,
+                    "steps_consumed": steps_consumed,
+                    "effective_effort": last_effective_effort,
+                    "escalation_hops": escalation_hops,
+                    "ttft_ms": first_ttft_ms,
+                    "elapsed_ms": elapsed_ms,
+                    "kv_hit_ratio": final_telemetry.get("cache_hit_ratio"),
+                    "reasoning_tokens": final_telemetry.get("reasoning_tokens"),
+                    "output_tokens": final_telemetry.get("total_output_tokens"),
+                },
+            )
         if on_state_change_cb:
             on_state_change_cb()
         raise

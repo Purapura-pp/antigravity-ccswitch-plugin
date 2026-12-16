@@ -452,6 +452,142 @@ html, body {
   color: var(--accent);
   border-color: rgba(56, 189, 248, 0.4);
 }
+.wl-fault-banner {
+  padding: 5px 7px;
+  border-radius: 5px;
+  background: var(--err-bg);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  color: var(--err);
+  font-family: var(--mono);
+  font-size: 10.2px;
+  line-height: 1.38;
+  word-break: break-word;
+}
+.wl-fault-banner.is-probing {
+  background: var(--warn-bg);
+  border-color: rgba(251, 191, 36, 0.45);
+  color: var(--warn);
+}
+.wl-fault-note {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  word-break: break-word;
+}
+details.audit-drawer {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 11.5px;
+}
+details.audit-drawer summary.audit-summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.audit-toolbar {
+  margin-top: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.audit-filters {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.audit-fbtn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 10.8px;
+  cursor: pointer;
+}
+.audit-fbtn.active {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.audit-path-bar {
+  margin-top: 6px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  word-break: break-all;
+}
+.audit-list {
+  margin-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.audit-row {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.audit-row.cat-BREAKER {
+  border-color: rgba(248, 113, 113, 0.5);
+}
+.audit-row.cat-FAULT {
+  border-color: rgba(251, 191, 36, 0.42);
+}
+.audit-row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-family: var(--mono);
+  font-size: 10.6px;
+}
+.audit-cat {
+  font-size: 9.8px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.ac-BREAKER { background: var(--err-bg); color: var(--err); }
+.ac-FAULT { background: var(--warn-bg); color: var(--warn); }
+.ac-SELF_HEAL { background: var(--accent-bg); color: var(--accent); }
+.ac-ESCALATION { background: var(--purple-bg); color: var(--purple); }
+.ac-CALL_OK, .ac-PROBE { background: var(--ok-bg); color: var(--ok); }
+.audit-msg {
+  font-size: 11.3px;
+  color: var(--fg);
+  word-break: break-word;
+}
+.audit-raw details summary {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  cursor: pointer;
+}
 details.debug-drawer {
   padding: 7px 10px;
   border-radius: 8px;
@@ -618,8 +754,9 @@ details.result-details summary {
       <div class="actions">
         <button type="button" class="action-btn" id="probe-btn" title="使用 G0 非思考模式并发测活五大白名单通道语义 TTFT">测活白名单</button>
         <button type="button" class="action-btn" id="reset-brk-btn" title="重置五大白名单通道熔断计数器">重置熔断</button>
+        <button type="button" class="action-btn" id="audit-toggle-btn" title="展开或定位持久化 JSONL 熔断与请求审计日志抽屉">审计日志 (0)</button>
         <button type="button" class="action-btn" id="poll-btn" title="切换每秒实时自动刷新">自动刷新: 开</button>
-        <button type="button" class="action-btn" id="clear-btn" title="清空已结束的历史记录">清理历史</button>
+        <button type="button" class="action-btn" id="clear-btn" title="清空已结束的面板任务卡片（不会删除 JSONL 审计日志）">清理历史</button>
       </div>
     </div>
     <div class="controls-row">
@@ -643,6 +780,28 @@ details.result-details summary {
 
   <div id="whitelist-grid" class="wl-grid"></div>
 
+  <details class="audit-drawer" id="audit-drawer">
+    <summary class="audit-summary">
+      <span id="audit-drawer-title">📋 熔断与请求持久化审计日志 (JSONL · 0 条)</span>
+      <span style="font-size:10.5px;color:var(--muted);font-family:var(--mono)">跨重启保留 · 清理历史不丢失</span>
+    </summary>
+    <div class="audit-toolbar">
+      <div class="audit-filters" id="audit-filter-bar">
+        <button type="button" class="audit-fbtn active" data-acat="ALL">全部</button>
+        <button type="button" class="audit-fbtn" data-acat="BREAKER">⚡ 熔断跳变</button>
+        <button type="button" class="audit-fbtn" data-acat="FAULT">❌ 故障/免熔断</button>
+        <button type="button" class="audit-fbtn" data-acat="SELF_HEAL">🩹 方言自愈</button>
+        <button type="button" class="audit-fbtn" data-acat="OK">✅ 完结/测活</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:5px">
+        <button type="button" class="open-file-link" id="open-audit-file-btn" style="display:none">打开 JSONL 文件</button>
+        <button type="button" class="open-file-link" id="clear-audit-btn" title="清空磁盘上的 ccswitch_audit.jsonl 审计日志文件">清空日志</button>
+      </div>
+    </div>
+    <div class="audit-path-bar" id="audit-path-label"></div>
+    <div class="audit-list" id="audit-list"></div>
+  </details>
+
   <div id="tasks-container" class="task-list"></div>
 
   <details class="debug-drawer" id="blocked-drawer" style="display:none">
@@ -657,6 +816,7 @@ details.result-details summary {
 
   const state = {
     filter: "all",
+    auditCatFilter: "ALL",
     autoPoll: true,
     probing: false,
     pollInFlight: false,
@@ -666,6 +826,7 @@ details.result-details summary {
     lastPoolsSig: "",
     lastWlSig: "",
     lastBlockedSig: "",
+    lastAuditSig: "",
     canUpdateContext: false,
     canMessage: false,
     attachedTaskId: "",
@@ -856,6 +1017,33 @@ details.result-details summary {
     if (!unixSec) return "";
     const d = new Date(unixSec * 1000);
     return d.toLocaleTimeString("zh-CN", { hour12: false });
+  }
+
+  function explainTripReason(tripReason, lastFaultCode, winSamples) {
+    const raw = String(tripReason || lastFaultCode || "");
+    let label = raw;
+    if (raw.indexOf("weighted_error_rate_") === 0) {
+      const parts = raw.split(":");
+      const rateNum = parseFloat(parts[0].replace("weighted_error_rate_", "")) || 0;
+      const code = parts[1] || lastFaultCode || "channel_fault";
+      label = "滑窗加权错误率 " + Math.round(rateNum * 100) + "% 超阈值 · " + code;
+    } else if (raw.indexOf("consecutive_hard_errors_") === 0) {
+      const parts = raw.split(":");
+      const cnt = parts[0].replace("consecutive_hard_errors_", "");
+      const code = parts[1] || lastFaultCode || "hard_fault";
+      label = "连续硬故障 x" + cnt + " 直熔断 · " + code;
+    } else if (raw.indexOf("half_open_probe_failed:") === 0) {
+      label = "单飞半开探路失败 (退避翻倍) · " + raw.replace("half_open_probe_failed:", "");
+    } else if (raw.indexOf("quality_degraded_escalation_rate_") === 0) {
+      label = "被动提权率 >=50% 防掺水二阶熔断";
+    }
+    if (Array.isArray(winSamples) && winSamples.length > 0) {
+      const seq = winSamples.slice(-6).map(function(s) {
+        return Number(s.weight || 0) === 0 ? "OK" : (s.code || "ERR");
+      }).join(", ");
+      label += " | 滑窗:[" + seq + "]";
+    }
+    return label;
   }
 
   function openFileInSidePane(fileUri) {
@@ -1630,7 +1818,27 @@ details.result-details summary {
         track.appendChild(fill);
         card.appendChild(track);
 
-        // 5 Diagnostic Capsules
+        // Direct Breaker Trip Reason Banner (on OPEN / PROBING) or Muted Last-Fault Note (on HEALTHY with Err > 0)
+        if (isOpen || isProbing || ch.trip_reason) {
+          const fb = document.createElement("div");
+          fb.className = "wl-fault-banner" + (isProbing && !isOpen ? " is-probing" : "");
+          fb.textContent = (isOpen ? "⚡ 熔断原因: " : "🔍 探路前因: ") +
+            explainTripReason(ch.trip_reason, ch.last_fault_code, ch.window_samples);
+          if (ch.last_fault_detail) {
+            fb.title = ch.last_fault_detail;
+          }
+          card.appendChild(fb);
+        } else if (ch.last_fault_code && Number(ch.weighted_error_rate || 0) > 0) {
+          const fn = document.createElement("div");
+          fn.className = "wl-fault-note";
+          fn.textContent = "最近波动: " + ch.last_fault_code + " (未达熔断线)";
+          if (ch.last_fault_detail) {
+            fn.title = ch.last_fault_detail;
+          }
+          card.appendChild(fn);
+        }
+
+        // Diagnostic Capsules
         const diagList = Array.isArray(ch.diagnostic_badges) ? ch.diagnostic_badges : [];
         if (diagList.length > 0) {
           const dRow = document.createElement("div");
@@ -1638,9 +1846,12 @@ details.result-details summary {
           diagList.forEach(function(d) {
             const cap = document.createElement("span");
             const isCrit = d === "QUALITY-DEGRADED" || d === "COT-TRUNCATED";
-            const isInfo = d === "ULTRA->MAX FALLBACK";
+            const isInfo = d === "ULTRA->MAX FALLBACK" || String(d).indexOf("COT-EXEMPT") === 0;
             cap.className = "diag-cap" + (isCrit ? " diag-err" : (isInfo ? " diag-info" : ""));
             cap.textContent = d;
+            if (String(d).indexOf("COT-EXEMPT") === 0) {
+              cap.title = "重度思考超单次时限但通道存活 (HTTP 200)，已自动豁免通道错误率与全局熔断";
+            }
             dRow.appendChild(cap);
           });
           card.appendChild(dRow);
@@ -1700,6 +1911,109 @@ details.result-details summary {
         hCard.appendChild(dRow);
       }
       wlGrid.appendChild(hCard);
+    }
+
+    // Render Persistent Rotating JSONL Audit Log Drawer
+    const auditEvents = Array.isArray(snap.audit_events) ? snap.audit_events : [];
+    const totalAuditCount = Number(snap.audit_event_count || auditEvents.length || 0);
+    const breakerTripCnt = auditEvents.filter(function(e) { return e && e.category === "BREAKER"; }).length;
+    setText(
+      document.getElementById("audit-toggle-btn"),
+      "审计日志 (" + totalAuditCount + (breakerTripCnt > 0 ? (" · ⚡" + breakerTripCnt) : "") + ")"
+    );
+    setText(
+      document.getElementById("audit-drawer-title"),
+      "📋 熔断与请求持久化审计日志 (JSONL · 最近 " + auditEvents.length + " 条" +
+        (breakerTripCnt > 0 ? (" · 含熔断事件 " + breakerTripCnt + " 条") : "") + ")"
+    );
+    const auditPathEl = document.getElementById("audit-path-label");
+    setText(auditPathEl, snap.audit_log_path ? ("日志文件: " + snap.audit_log_path) : "");
+    const openAuditBtn = document.getElementById("open-audit-file-btn");
+    if (snap.audit_log_uri) {
+      setDisplay(openAuditBtn, "inline-block");
+      openAuditBtn.onclick = function() { openFileInSidePane(snap.audit_log_uri); };
+    } else {
+      setDisplay(openAuditBtn, "none");
+    }
+
+    document.querySelectorAll(".audit-fbtn").forEach(function(btn) {
+      const active = btn.getAttribute("data-acat") === state.auditCatFilter;
+      if (btn.classList.contains("active") !== active) btn.classList.toggle("active", active);
+    });
+
+    const filteredAudit = auditEvents.filter(function(ev) {
+      if (!ev) return false;
+      if (state.auditCatFilter === "ALL") return true;
+      if (state.auditCatFilter === "OK") return ev.category === "CALL_OK" || ev.category === "PROBE";
+      if (state.auditCatFilter === "FAULT") return ev.category === "FAULT" || ev.category === "ESCALATION";
+      return ev.category === state.auditCatFilter;
+    });
+
+    const auditSig = JSON.stringify([state.auditCatFilter, filteredAudit.length, filteredAudit[0] && filteredAudit[0].ts]);
+    if (auditSig !== state.lastAuditSig) {
+      state.lastAuditSig = auditSig;
+      const aList = document.getElementById("audit-list");
+      aList.textContent = "";
+      if (filteredAudit.length === 0) {
+        const emptyRow = document.createElement("div");
+        emptyRow.style.color = "var(--muted)";
+        emptyRow.style.padding = "8px 4px";
+        emptyRow.textContent = "当前分类下暂无审计日志记录。";
+        aList.appendChild(emptyRow);
+      } else {
+        const frag = document.createDocumentFragment();
+        filteredAudit.forEach(function(ev) {
+          const cat = ev.category || "CALL_OK";
+          const row = document.createElement("div");
+          row.className = "audit-row cat-" + cat;
+
+          const head = document.createElement("div");
+          head.className = "audit-row-head";
+
+          const tm = document.createElement("span");
+          tm.style.color = "var(--muted)";
+          tm.textContent = ev.time_local ? String(ev.time_local).slice(11) : formatTime(ev.ts);
+          head.appendChild(tm);
+
+          const cBadge = document.createElement("span");
+          cBadge.className = "audit-cat ac-" + cat;
+          cBadge.textContent = cat;
+          head.appendChild(cBadge);
+
+          if (ev.channel) {
+            const chSpan = document.createElement("span");
+            chSpan.style.fontWeight = "600";
+            chSpan.textContent = ev.channel;
+            head.appendChild(chSpan);
+          }
+
+          row.appendChild(head);
+
+          const msgDiv = document.createElement("div");
+          msgDiv.className = "audit-msg";
+          msgDiv.textContent = ev.summary || ev.event_type || "";
+          row.appendChild(msgDiv);
+
+          if (ev.details && Object.keys(ev.details).length > 0) {
+            const rawWrap = document.createElement("div");
+            rawWrap.className = "audit-raw";
+            const det = document.createElement("details");
+            const sum = document.createElement("summary");
+            sum.textContent = "查看结构化字段明细";
+            const pre = document.createElement("pre");
+            pre.className = "preview-pre";
+            pre.style.maxHeight = "130px";
+            pre.textContent = JSON.stringify(ev.details, null, 2);
+            det.appendChild(sum);
+            det.appendChild(pre);
+            rawWrap.appendChild(det);
+            row.appendChild(rawWrap);
+          }
+
+          frag.appendChild(row);
+        });
+        aList.appendChild(frag);
+      }
     }
 
     // Collapsed Debug Drawer for Blocked Non-Whitelist Channels
@@ -1872,6 +2186,26 @@ details.result-details summary {
 
   document.getElementById("reset-brk-btn").addEventListener("click", function() {
     callMonitorState("reset_breakers");
+  });
+
+  document.getElementById("audit-toggle-btn").addEventListener("click", function() {
+    const dr = document.getElementById("audit-drawer");
+    dr.open = !dr.open;
+    if (dr.open) {
+      dr.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+    reportSize();
+  });
+
+  document.getElementById("audit-filter-bar").addEventListener("click", function(evt) {
+    const btn = evt.target.closest(".audit-fbtn");
+    if (!btn) return;
+    state.auditCatFilter = btn.getAttribute("data-acat") || "ALL";
+    render();
+  });
+
+  document.getElementById("clear-audit-btn").addEventListener("click", function() {
+    callMonitorState("clear_audit_logs");
   });
 
   document.getElementById("probe-btn").addEventListener("click", async function() {

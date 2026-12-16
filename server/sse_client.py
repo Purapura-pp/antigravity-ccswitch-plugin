@@ -592,6 +592,40 @@ def _set_active_socket_timeout(conn: Any, resp: Any, timeout_s: float) -> None:
             pass
 
 
+def _build_soft_deadline_fault(
+    *,
+    soft_total_deadline_s: float,
+    proved_alive_cot: bool,
+    endpoint_label: str,
+) -> FaultClassification:
+    """
+    Distinguishes a genuinely unresponsive channel from a healthy channel actively executing
+    a heavy reasoning chain (`HTTP 200` + live CoT/in_progress events) that hit the single-call
+    MCP safety ceiling (`soft_total_deadline_s`).
+    - When `proved_alive_cot` is True: returns `TICKET_SEMANTIC_FAULT` (`weight=0.0`) so the
+      ticket can escalate/report cleanly WITHOUT falsely tripping the channel's global breaker!
+    """
+    if proved_alive_cot:
+        return FaultClassification(
+            bucket="TICKET_SEMANTIC_FAULT",
+            weight=0.0,
+            is_hard_channel_error=False,
+            reason_code="heavy_cot_deadline_exceeded",
+            detail=(
+                f"{endpoint_label} channel healthy (HTTP 200, active CoT), single-ticket thinking "
+                f"exceeded {soft_total_deadline_s}s safety budget (exempted from channel breaker)."
+            ),
+            cot_truncated=True,
+        )
+    return FaultClassification(
+        bucket="CHANNEL_FAULT",
+        weight=1.0,
+        is_hard_channel_error=True,
+        reason_code="total_stream_deadline_exceeded",
+        detail=f"{endpoint_label} stream exceeded {soft_total_deadline_s}s MCP safety budget without active CoT.",
+    )
+
+
 def _execute_single_sse_attempt(
     *,
     base_url: str,
@@ -753,14 +787,13 @@ def _execute_single_sse_attempt(
                 if salvaged is not None:
                     return 200, None, salvaged
                 elapsed_ms = int(round(total_elapsed * 1000))
-                fault = FaultClassification(
-                    bucket="CHANNEL_FAULT",
-                    weight=1.0,
-                    is_hard_channel_error=True,
-                    reason_code="total_stream_deadline_exceeded",
-                    detail=f"Stream exceeded {soft_total_deadline_s}s MCP safety budget before producing final answer.",
+                proved_alive = (ttft_ms is not None) or bool(reasoning_parts) or bool(content_parts)
+                fault = _build_soft_deadline_fault(
+                    soft_total_deadline_s=soft_total_deadline_s,
+                    proved_alive_cot=proved_alive,
+                    endpoint_label="Chat SSE",
                 )
-                return 200, None, SSEResult(False, 200, actual_model, "", "", [], "", {}, False, ttft_ms, elapsed_ms, fault)
+                return 200, None, SSEResult(False, 200, actual_model, "", "".join(reasoning_parts), [], "", {}, False, ttft_ms, elapsed_ms, fault)
 
             if last_semantic_mono is None:
                 rem = ttft_timeout_s - total_elapsed
@@ -806,14 +839,13 @@ def _execute_single_sse_attempt(
                     )
                     if salvaged is not None:
                         return 200, None, salvaged
-                    fault = FaultClassification(
-                        bucket="CHANNEL_FAULT",
-                        weight=1.0,
-                        is_hard_channel_error=True,
-                        reason_code="total_stream_deadline_exceeded",
-                        detail=f"Stream exceeded {soft_total_deadline_s}s MCP safety budget.",
+                    proved_alive = (ttft_ms is not None) or bool(reasoning_parts) or bool(content_parts)
+                    fault = _build_soft_deadline_fault(
+                        soft_total_deadline_s=soft_total_deadline_s,
+                        proved_alive_cot=proved_alive,
+                        endpoint_label="Chat SSE",
                     )
-                    return 200, None, SSEResult(False, 200, actual_model, "", "", [], "", {}, False, ttft_ms, int(round(el_to * 1000)), fault)
+                    return 200, None, SSEResult(False, 200, actual_model, "", "".join(reasoning_parts), [], "", {}, False, ttft_ms, int(round(el_to * 1000)), fault)
                 if last_semantic_mono is None:
                     fault = FaultClassification(
                         bucket="CHANNEL_FAULT",
@@ -1493,14 +1525,13 @@ def _execute_responses_sse_attempt(
                 if salvaged is not None:
                     return 200, None, salvaged
                 elapsed_ms = int(round(total_elapsed * 1000))
-                fault = FaultClassification(
-                    bucket="CHANNEL_FAULT",
-                    weight=1.0,
-                    is_hard_channel_error=True,
-                    reason_code="total_stream_deadline_exceeded",
-                    detail=f"Responses stream exceeded {soft_total_deadline_s}s MCP safety budget.",
+                proved_alive = (ttft_ms is not None) or saw_in_progress or bool(reasoning_parts) or bool(commentary_parts)
+                fault = _build_soft_deadline_fault(
+                    soft_total_deadline_s=soft_total_deadline_s,
+                    proved_alive_cot=proved_alive,
+                    endpoint_label="Responses SSE",
                 )
-                return 200, None, SSEResult(False, 200, actual_model, "", "", [], "", {}, False, ttft_ms, elapsed_ms, fault)
+                return 200, None, SSEResult(False, 200, actual_model, "", "".join(reasoning_parts), [], "", {}, False, ttft_ms, elapsed_ms, fault)
 
             if last_semantic_mono is None:
                 if not strict_watchdog_override and saw_in_progress and last_in_progress_mono is not None:
@@ -1555,15 +1586,14 @@ def _execute_responses_sse_attempt(
                     )
                     if salvaged is not None:
                         return 200, None, salvaged
-                    fault = FaultClassification(
-                        bucket="CHANNEL_FAULT",
-                        weight=1.0,
-                        is_hard_channel_error=True,
-                        reason_code="total_stream_deadline_exceeded",
-                        detail=f"Responses stream exceeded {soft_total_deadline_s}s MCP safety budget.",
+                    proved_alive = (ttft_ms is not None) or saw_in_progress or bool(reasoning_parts) or bool(commentary_parts)
+                    fault = _build_soft_deadline_fault(
+                        soft_total_deadline_s=soft_total_deadline_s,
+                        proved_alive_cot=proved_alive,
+                        endpoint_label="Responses SSE",
                     )
                     return 200, None, SSEResult(
-                        False, 200, actual_model, "", "", [], "", {}, False, ttft_ms, int(round(el_to * 1000)), fault
+                        False, 200, actual_model, "", "".join(reasoning_parts), [], "", {}, False, ttft_ms, int(round(el_to * 1000)), fault
                     )
                 if last_semantic_mono is None:
                     fault = FaultClassification(
