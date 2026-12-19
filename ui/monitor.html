@@ -255,6 +255,10 @@ html, body {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent-bg);
 }
+.task-card.is-handover {
+  border-color: rgba(167, 139, 250, 0.55);
+  box-shadow: 0 0 0 1px var(--purple-bg);
+}
 .task-card.is-error {
   border-color: rgba(248, 113, 113, 0.45);
 }
@@ -627,6 +631,7 @@ details.debug-drawer summary {
 }
 .st-running { background: var(--accent-bg); color: var(--accent); }
 .st-done { background: var(--ok-bg); color: var(--ok); }
+.st-handover { background: var(--purple-bg); color: var(--purple); }
 .st-error { background: var(--err-bg); color: var(--err); }
 .task-title {
   font-size: 12.5px;
@@ -656,6 +661,11 @@ details.debug-drawer summary {
 .live-action.running-bar {
   border-color: rgba(56, 189, 248, 0.35);
   background: var(--accent-bg);
+}
+.live-action.handover-bar {
+  border-color: rgba(167, 139, 250, 0.42);
+  background: var(--purple-bg);
+  color: var(--purple);
 }
 .steps-box {
   display: flex;
@@ -1430,15 +1440,27 @@ details.result-details summary {
 
   function updateTaskCard(refs, task) {
     const isRunning = task.status === "running";
-    const isErr = task.status === "error" || task.status === "interrupted";
-    setClass(refs.card, "task-card" + (isRunning ? " is-running" : (isErr ? " is-error" : "")));
+    const isLegacyHandover =
+      !isRunning &&
+      task.status === "error" &&
+      (String(task.actual_model || "").indexOf("antigravity-") === 0 ||
+        String(task.error || "").indexOf("host takeover") !== -1);
+    const isHandover = task.status === "handover" || isLegacyHandover;
+    const isErr = !isHandover && (task.status === "error" || task.status === "interrupted");
+    setClass(
+      refs.card,
+      "task-card" + (isRunning ? " is-running" : (isHandover ? " is-handover" : (isErr ? " is-error" : "")))
+    );
 
     const km = kindMeta(task.kind);
     setClass(refs.kindBadge, "badge " + km.cls);
     setText(refs.kindBadge, task.group_label || km.label);
 
     const dispModel = task.actual_model || task.requested_model || "auto";
-    setText(refs.modelBadge, task.fallback_from ? (task.fallback_from + " -> " + dispModel) : dispModel);
+    const fromModel =
+      task.fallback_from ||
+      (isHandover && task.requested_model && task.requested_model !== dispModel ? task.requested_model : "");
+    setText(refs.modelBadge, fromModel ? (fromModel + " -> " + dispModel) : dispModel);
 
     const gm = task.gear ? gearMeta(task.gear, task.pool_tag, task.escalated_from) : null;
     if (gm) {
@@ -1472,6 +1494,16 @@ details.result-details summary {
       setDisplay(refs.pulseDot, "inline-block");
       const txt = "运行中 · " + secStr;
       if (refs.statusText.nodeValue !== txt) refs.statusText.nodeValue = txt;
+    } else if (isHandover) {
+      setClass(refs.statusTag, "status-tag st-handover");
+      setDisplay(refs.pulseDot, "none");
+      const hoCode = String(task.handover_status || "");
+      const hoPrefix =
+        hoCode === "ESCALATE_TO_ANTIGRAVITY_FAST_SUBAGENT"
+          ? "R20 宿主接管 · "
+          : (hoCode === "ESCALATE_TO_ANTIGRAVITY_HIGH_SUBAGENT" ? "R60 子代理接管 · " : "已移交主控 · ");
+      const txt = hoPrefix + secStr;
+      if (refs.statusText.nodeValue !== txt) refs.statusText.nodeValue = txt;
     } else if (isErr) {
       setClass(refs.statusTag, "status-tag st-error");
       setDisplay(refs.pulseDot, "none");
@@ -1493,9 +1525,16 @@ details.result-details summary {
       setDisplay(refs.wsEl, "none");
     }
 
-    if (task.current_action && (isRunning || isErr)) {
-      setClass(refs.liveActionEl, "live-action" + (isRunning ? " running-bar" : ""));
-      setText(refs.liveActionEl, task.current_action);
+    if (task.current_action && (isRunning || isHandover || isErr)) {
+      setClass(
+        refs.liveActionEl,
+        "live-action" + (isRunning ? " running-bar" : (isHandover ? " handover-bar" : ""))
+      );
+      const actTxt =
+        isLegacyHandover && String(task.current_action).indexOf("执行失败:") === 0
+          ? ("⚡ 已移交 R60 主控模型亲自接管（" + String(task.current_action).replace(/^执行失败:\s*/, "") + "）")
+          : task.current_action;
+      setText(refs.liveActionEl, actTxt);
       setDisplay(refs.liveActionEl, "flex");
     } else {
       setDisplay(refs.liveActionEl, "none");
@@ -1541,7 +1580,7 @@ details.result-details summary {
       setDisplay(refs.ctxBtn, "none");
     }
 
-    if ((isErr || task.escalated_from) && state.canMessage) {
+    if ((isErr || isHandover || task.escalated_from) && state.canMessage) {
       setDisplay(refs.msgBtn, "inline-block");
     } else {
       setDisplay(refs.msgBtn, "none");
@@ -1550,7 +1589,10 @@ details.result-details summary {
     const previewText = task.error || task.result_preview || "";
     if (previewText) {
       setDisplay(refs.detailsEl, "block");
-      setText(refs.summaryEl, task.error ? "查看异常详情" : "查看模型输出预览");
+      setText(
+        refs.summaryEl,
+        isHandover ? "查看单向提权与宿主接管说明" : (task.error ? "查看异常详情" : "查看模型输出预览")
+      );
 
       if (!refs.detailsInitialized) {
         refs.detailsInitialized = true;
@@ -1604,8 +1646,8 @@ details.result-details summary {
       snap.codex_configured_model ? ("Codex默认: " + snap.codex_configured_model) : ""
     );
 
-    const counts = snap.counts || { total: 0, running: 0, done: 0, error: 0 };
-    const finishedCount = (counts.done || 0) + (counts.error || 0);
+    const counts = snap.counts || { total: 0, running: 0, done: 0, handover: 0, error: 0 };
+    const finishedCount = (counts.done || 0) + (counts.handover || 0) + (counts.error || 0);
     setText(document.getElementById("f-all"), "全部 (" + (counts.total || 0) + ")");
     setText(document.getElementById("f-running"), "运行中 (" + (counts.running || 0) + ")");
     setText(document.getElementById("f-finished"), "已结束 (" + finishedCount + ")");

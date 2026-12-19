@@ -38,12 +38,22 @@ Because an external MCP server cannot directly invoke Antigravity built-in model
 3. **`status == "ESCALATE_TO_MASTER_SELF"` (`Rank 60`, 1–2 steps remaining or `PAYLOAD_FATAL`)**:
    - Finish the remaining patch/diagnosis directly in the main agent using `resume_context.verified_facts` and `evidence_anchors`.
 
-## 3. Tool Reference
+## 3. Long-Running Multi-Step Heartbeat Continuation (`RUNNING_ASYNC` / `job_id`) & Zero Duplicate Spawns
+
+Antigravity's host MCP client enforces a ~5-minute (`300s`) synchronous RPC ceiling, whereas a 10–16 step `gpt-6.3-astra` codebase audit can run for 8–15 minutes across 30+ file reads:
+
+1. **Direct Dispatch Without Double-Wrapping**: `ccswitch_dispatch` (and `ccswitch_explore_codebase`) IS already an isolated multi-step file-reading ReAct sub-agent runner. For 1–4 tickets, call `ccswitch_dispatch` directly from the main agent instead of wrapping it inside an extra `invoke_subagent(TypeName="self")` layer (reserve `ccswitch-dispatcher` for `>4`-ticket multi-batch orchestration).
+2. **`status == "RUNNING_ASYNC"` Means Healthy & Actively Reading Files**:
+   - At `~195s` (safely before the `300s` host MCP RPC limit), `ccswitch_dispatch` / `ccswitch_explore_codebase` returns `status: "RUNNING_ASYNC"` (`isError: false`) with `job_id` and `live_progress` (current ReAct round, elapsed time, KV hit ratio, and the exact files/searches just executed).
+   - **NEVER interpret `RUNNING_ASYNC` (or a host RPC timeout) as a startup failure, NEVER call `invoke_subagent`, and NEVER launch a second `ccswitch_dispatch` or `ccswitch_chat` for the same task!**
+   - Simply call `ccswitch_dispatch(job_id=<envelope.job_id>)` (or `ccswitch_dispatch(list_running_only=True)` if you ever need to check active `job_id`s after an interruption) repeatedly until `status` transitions to `"PASS"`, `"FAIL"`, or `"ESCALATE_*"`.
+
+## 4. Tool Reference
 
 - **`ccswitch_dispatch`** *(compatible alias `ccswitch_dispatch_subagent`)*:
-  Accepts `requested_model`, `gear` (`AUTO|G0|G1|G2|G3`), `allow_host_rank20`, `resume_context`, `corpus_snapshot_id`, `execution_guard` (`tool_allowlist`, `max_react_steps=16`, `expected_steps`, `heavy_context_output`, `schedule_policy`), and `task_payload` (`objective`, `working_tree_overrides`, `acceptance_criteria`), or batch `tickets: [...]`.
+  Accepts `requested_model`, `gear` (`AUTO|G0|G1|G2|G3`), `allow_host_rank20`, `resume_context`, `corpus_snapshot_id`, `execution_guard` (`tool_allowlist`, `max_react_steps=16`, `expected_steps`, `heavy_context_output`, `schedule_policy`), `task_payload` (`objective`, `working_tree_overrides`, `acceptance_criteria`), batch `tickets: [...]`, or async continuation parameters (`job_id`, `sync_wait_s=195`, `list_running_only`, `cancel_job_id`).
 - **`ccswitch_corpus_snapshot`**:
   `action: "build" | "prewarm" | "evaluate_compaction" | "list" | "delete" | "clear"`. Freezes 3-tier stratified Layer-2 snapshots (`Manuals/Headers -> Base Libs -> Business Src`) and checks LSM compaction (`remaining_tickets >= L_base / D`).
 - **`ccswitch_open_monitor`** & **`ccswitch_status_card`**:
-  Render the live v1.5.0 5-Whitelist + Host Takeover telemetry UI (`TTFT ms`, `KV Hit %`, `CoT Load %`, `Err %`, `Esc %`, `Saved USD`, and diagnostic capsules).
+  Render the live v1.5.0 5-Whitelist + Host Takeover telemetry UI (`TTFT ms`, `KV Hit %`, `CoT Load %`, `Err %`, `Esc %`, `Saved USD`, diagnostic capsules, and `[ACTIVE_RUNNING_SUBAGENTS]` digest).
 - **`ccswitch_list_models`**, **`ccswitch_chat`**, **`ccswitch_panel`**, **`ccswitch_explore_codebase`**, **`ccswitch_codex_exec`**.

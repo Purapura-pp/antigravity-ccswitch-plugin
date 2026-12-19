@@ -1569,6 +1569,8 @@ def run_master_worker_ticket(
     group_label: Optional[str] = None,
     on_state_change_cb: Optional[Callable[[], None]] = None,
     audit_logger: Optional[Any] = None,
+    preallocated_task_id: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """
     Executes a v1.5.0 Master-Worker Sub-Agent Dispatch Envelope and returns a 5-State
@@ -1590,29 +1592,23 @@ def run_master_worker_ticket(
             host_high_subagent_available=host_high_subagent_available,
             detail=f"workspace_dir_not_found:{workspace_dir}",
         )
+        if preallocated_task_id:
+            tracker.finish_task(
+                preallocated_task_id,
+                ok=False,
+                actual_model=str(handover.canonical_model),
+                error=f"workspace_dir_not_found:{workspace_dir}",
+                fallback_from=init_spec.canonical_id,
+                handover_status=str(handover.handover_status or ""),
+            )
         if audit_logger is not None:
             audit_logger.record(
-                category="CALL_OK",
-                event_type="dispatch_ticket_completed",
-                channel=cur_model,
-                task_id=task_id,
-                summary=(
-                    f"[{cur_model}] 子代理工单完结 PASS (步数={steps_consumed}, 档位={last_effective_effort}, "
-                    f"TTFT={first_ttft_ms}ms, 耗时={round(elapsed_ms/1000.0, 1)}s, "
-                    f"KV命中={round(float(final_telemetry.get('cache_hit_ratio') or 0)*100, 1)}%)"
-                ),
-                details={
-                    "initial_model": init_spec.canonical_id,
-                    "final_model": cur_model,
-                    "steps_consumed": steps_consumed,
-                    "effective_effort": last_effective_effort,
-                    "escalation_hops": escalation_hops,
-                    "ttft_ms": first_ttft_ms,
-                    "elapsed_ms": elapsed_ms,
-                    "kv_hit_ratio": final_telemetry.get("cache_hit_ratio"),
-                    "reasoning_tokens": final_telemetry.get("reasoning_tokens"),
-                    "output_tokens": final_telemetry.get("total_output_tokens"),
-                },
+                category="FAULT",
+                event_type="workspace_dir_not_found",
+                channel=init_spec.canonical_id,
+                task_id=preallocated_task_id or "",
+                summary=f"[{init_spec.canonical_id}] 工作区路径不存在直交宿主 Rank 60 (免熔断 weight=0.0): {workspace_dir}",
+                details={"workspace_dir": workspace_dir, "handover_status": handover.handover_status, "weight": 0.0},
             )
         if on_state_change_cb:
             on_state_change_cb()
@@ -1748,36 +1744,35 @@ def run_master_worker_ticket(
         out_tok: int,
         saved_val: float,
         eff_str: str,
+        cur_task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         elapsed_ms = int(round((time.monotonic() - t_ticket_start) * 1000))
         denom = hit_tok + miss_tok
         if audit_logger is not None:
             audit_logger.record(
-                category="CALL_OK",
-                event_type="dispatch_ticket_completed",
-                channel=cur_model,
-                task_id=task_id,
+                category="ESCALATION",
+                event_type="dispatch_host_handover",
+                channel=init_spec.canonical_id,
+                task_id=cur_task_id or "",
                 summary=(
-                    f"[{cur_model}] 子代理工单完结 PASS (步数={steps_consumed}, 档位={last_effective_effort}, "
-                    f"TTFT={first_ttft_ms}ms, 耗时={round(elapsed_ms/1000.0, 1)}s, "
-                    f"KV命中={round(float(final_telemetry.get('cache_hit_ratio') or 0)*100, 1)}%)"
+                    f"[{init_spec.canonical_id} -> {sel.canonical_model}] "
+                    f"子代理工单移交宿主接管 ({sel.handover_status}, Rank {sel.rank})"
                 ),
                 details={
                     "initial_model": init_spec.canonical_id,
-                    "final_model": cur_model,
-                    "steps_consumed": steps_consumed,
-                    "effective_effort": last_effective_effort,
+                    "handover_target": sel.canonical_model,
+                    "handover_status": sel.handover_status,
+                    "final_rank": sel.rank,
                     "escalation_hops": escalation_hops,
-                    "ttft_ms": first_ttft_ms,
+                    "escalation_reasons": escalation_reasons,
+                    "ttft_ms": ttft_val,
                     "elapsed_ms": elapsed_ms,
-                    "kv_hit_ratio": final_telemetry.get("cache_hit_ratio"),
-                    "reasoning_tokens": final_telemetry.get("reasoning_tokens"),
-                    "output_tokens": final_telemetry.get("total_output_tokens"),
+                    "summary": summary_msg[:240],
                 },
             )
         if on_state_change_cb:
             on_state_change_cb()
-        return {
+        env_out: Dict[str, Any] = {
             "protocol_version": "1.5",
             "ok": False,
             "status": sel.handover_status,
@@ -1824,9 +1819,29 @@ def run_master_worker_ticket(
                 "elapsed_ms": elapsed_ms,
             },
         }
+        if cur_task_id:
+            env_out["task_id"] = cur_task_id
+        return env_out
 
     # Immediate Host Handover if initial external channel(s) are tripped!
     if cur_sel.kind == "HOST_HANDOVER":
+        entry_tid = tracker.start_task(
+            kind="subagent",
+            title=objective,
+            requested_model=init_spec.canonical_id,
+            workspace_dir=workspace_dir,
+            group_label=group_label or f"子代理工单 · Rank {init_spec.rank}",
+            permission_mode=f"{decision.gear} (Rank {init_spec.rank})",
+            explicit_task_id=preallocated_task_id,
+        )
+        tracker.finish_task(
+            entry_tid,
+            ok=False,
+            actual_model=str(cur_sel.canonical_model),
+            error=cur_sel.reason,
+            fallback_from=init_spec.canonical_id,
+            handover_status=str(cur_sel.handover_status or ""),
+        )
         return _emit_host_handover_envelope(
             cur_sel,
             summary_msg=f"External channel unavailable on dispatch entry: {cur_sel.reason}",
@@ -1841,6 +1856,7 @@ def run_master_worker_ticket(
             out_tok=0,
             saved_val=0.0,
             eff_str="host_handover",
+            cur_task_id=entry_tid,
         )
 
     cur_model = cur_sel.canonical_model
@@ -1855,6 +1871,7 @@ def run_master_worker_ticket(
         workspace_dir=workspace_dir,
         group_label=group_label or f"子代理工单 · Rank {cur_rank}",
         permission_mode=f"{decision.gear} (Rank {cur_rank})",
+        explicit_task_id=preallocated_task_id,
     )
     tracker.update_task(
         task_id,
@@ -1952,6 +1969,24 @@ def run_master_worker_ticket(
     try:
         step = 1
         while step <= max_steps:
+            if cancel_event is not None and cancel_event.is_set():
+                tracker.finish_task(task_id, ok=False, error="工单已由调用方主动取消 (cancel_job_id)")
+                if on_state_change_cb:
+                    on_state_change_cb()
+                return {
+                    "protocol_version": "1.5",
+                    "ok": False,
+                    "task_id": task_id,
+                    "job_id": task_id,
+                    "status": "CANCELLED",
+                    "executive_summary": "工单已由调用方通过 cancel_job_id 主动停止。",
+                    "deliverables": {"unified_diff_path": saved_patch_path, "evidence_anchors": evidence_anchors},
+                    "resume_context": {
+                        "verified_facts": verified_facts_log[-8:],
+                        "failed_attempts_log": scoreboard.failed_attempts_log[-4:],
+                        "evidence_anchors": evidence_anchors,
+                    },
+                }
             tracker.update_task(
                 task_id,
                 requested_model=cur_model,
@@ -1966,6 +2001,26 @@ def run_master_worker_ticket(
                 else None
             )
 
+            live_astra_eff: Optional[str] = None
+            if conn_factory is None and cur_spec.family == "gpt_astra":
+                if decision.gear == "G0":
+                    live_astra_eff = "low"
+                elif decision.gear == "G1":
+                    live_astra_eff = "medium"
+                elif decision.gear == "G2":
+                    # Align G2 multi-step ReAct worker turns with Codex CLI (`model_reasoning_effort = "high"`)
+                    # so each step completes well inside upstream 300s Go relay HTTP stream walls.
+                    live_astra_eff = "high"
+                elif active_profiles.get(cur_model).upstream_300s_wall_seen:
+                    live_astra_eff = "high"
+
+            eff_req_max_tok: Optional[int] = (
+                None
+                if (conn_factory is None and cur_spec.family in ("gpt_sol", "gpt_astra") and max_output_tokens == 131_072)
+                else max_output_tokens
+            )
+            live_soft_deadline: Optional[float] = 270.0 if conn_factory is None else None
+
             sse_res, audit_meta = call_whitelist_sse(
                 base_url=base_url,
                 api_key=api_key,
@@ -1978,9 +2033,12 @@ def run_master_worker_ticket(
                 wire_dialect="SELF_HOSTED_RAW" if wire_dialect == "vllm_native" else "OPENAI_RELAY",
                 tools=FROZEN_WORKER_TOOLS,
                 tool_choice="auto",
-                requested_max_tokens=max_output_tokens,
+                requested_max_tokens=eff_req_max_tok,
                 raw_extra_params=raw_extra_params,
                 sticky_session_id=sticky_id,
+                soft_total_deadline_s=live_soft_deadline,
+                allow_partial_text_salvage=True,
+                advisory_effort_override=live_astra_eff,
                 conn_factory=conn_factory,
             )
             last_effective_effort = str(audit_meta.get("effective_effort") or last_effective_effort)
@@ -2021,7 +2079,14 @@ def run_master_worker_ticket(
                     detail=sse_res.fault.detail,
                 )
                 escalation_reasons.append(handover.reason)
-                tracker.finish_task(task_id, ok=False, actual_model=cur_model, error=handover.reason)
+                tracker.finish_task(
+                    task_id,
+                    ok=False,
+                    actual_model=str(handover.canonical_model),
+                    error=handover.reason,
+                    fallback_from=cur_model,
+                    handover_status=str(handover.handover_status or ""),
+                )
                 return _emit_host_handover_envelope(
                     handover,
                     summary_msg=f"PAYLOAD_FATAL ({sse_res.fault.reason_code}): {sse_res.fault.detail}",
@@ -2036,6 +2101,7 @@ def run_master_worker_ticket(
                     out_tok=agg_output_tokens,
                     saved_val=agg_saved_usd,
                     eff_str=last_effective_effort,
+                    cur_task_id=task_id,
                 )
 
             # Bucket 2: CHANNEL_FAULT -> record channel window fault + step strictly upward (AC 1, AC 3, AC 4)
@@ -2076,7 +2142,14 @@ def run_master_worker_ticket(
                 tracker.add_step(task_id, f"通道故障单向升级: {esc_msg}")
 
                 if next_sel.kind == "HOST_HANDOVER":
-                    tracker.finish_task(task_id, ok=False, actual_model=prev_model, error=esc_msg)
+                    tracker.finish_task(
+                        task_id,
+                        ok=False,
+                        actual_model=str(next_sel.canonical_model),
+                        error=esc_msg,
+                        fallback_from=prev_model,
+                        handover_status=str(next_sel.handover_status or ""),
+                    )
                     return _emit_host_handover_envelope(
                         next_sel,
                         summary_msg=f"Channel fault on {prev_model} ({sse_res.fault.reason_code}); escalated upward to {next_sel.canonical_model} (Rank {next_sel.rank}).",
@@ -2091,6 +2164,7 @@ def run_master_worker_ticket(
                         out_tok=agg_output_tokens,
                         saved_val=agg_saved_usd,
                         eff_str=last_effective_effort,
+                        cur_task_id=task_id,
                     )
 
                 # External upward channel switch: scrub heterogeneous `reasoning_content` if mid-trajectory!
@@ -2159,7 +2233,14 @@ def run_master_worker_ticket(
                 escalation_reasons.append(hop_desc)
                 tracker.add_step(task_id, f"重思考超时免熔断提权: {hop_desc}")
                 if next_sel.kind == "HOST_HANDOVER":
-                    tracker.finish_task(task_id, ok=False, actual_model=prev_model, error=hop_desc)
+                    tracker.finish_task(
+                        task_id,
+                        ok=False,
+                        actual_model=str(next_sel.canonical_model),
+                        error=hop_desc,
+                        fallback_from=prev_model,
+                        handover_status=str(next_sel.handover_status or ""),
+                    )
                     return _emit_host_handover_envelope(
                         next_sel,
                         summary_msg=f"Heavy CoT exceeded single-call deadline on {prev_model} (breaker exempted) -> escalated to {next_sel.canonical_model} (Rank {next_sel.rank}).",
@@ -2174,6 +2255,7 @@ def run_master_worker_ticket(
                         out_tok=agg_output_tokens,
                         saved_val=agg_saved_usd,
                         eff_str=last_effective_effort,
+                        cur_task_id=task_id,
                     )
                 messages = scrub_messages_for_hot_handover(
                     messages,
@@ -2427,7 +2509,14 @@ def run_master_worker_ticket(
                     )
 
                 if next_sel.kind == "HOST_HANDOVER":
-                    tracker.finish_task(task_id, ok=False, actual_model=prev_model, error=hop_desc)
+                    tracker.finish_task(
+                        task_id,
+                        ok=False,
+                        actual_model=str(next_sel.canonical_model),
+                        error=hop_desc,
+                        fallback_from=prev_model,
+                        handover_status=str(next_sel.handover_status or ""),
+                    )
                     return _emit_host_handover_envelope(
                         next_sel,
                         summary_msg=f"Ticket capability escalation ({cap_trigger}) after {step} steps on {prev_model} -> handed over to {next_sel.canonical_model} (Rank {next_sel.rank}).",
@@ -2442,6 +2531,7 @@ def run_master_worker_ticket(
                         out_tok=agg_output_tokens,
                         saved_val=agg_saved_usd,
                         eff_str=last_effective_effort,
+                        cur_task_id=task_id,
                     )
 
                 # Hot Handover across external channels: strip ALL historical `reasoning_content` + append `[ESCALATION_HANDOVER]`!
@@ -2470,6 +2560,12 @@ def run_master_worker_ticket(
                     "content": "[SUPERVISOR_FINALIZE] Tool quota exhausted. Produce your structured executive summary and evidence anchors immediately.",
                 }
             ]
+            synth_eff: Optional[str] = "high" if (conn_factory is None and cur_spec.family == "gpt_astra") else None
+            synth_max_tok: Optional[int] = (
+                None
+                if (conn_factory is None and cur_spec.family in ("gpt_sol", "gpt_astra") and max_output_tokens == 131_072)
+                else max_output_tokens
+            )
             sse_fin, audit_fin = call_whitelist_sse(
                 base_url=base_url,
                 api_key=api_key,
@@ -2482,7 +2578,10 @@ def run_master_worker_ticket(
                 wire_dialect="SELF_HOSTED_RAW" if wire_dialect == "vllm_native" else "OPENAI_RELAY",
                 tools=FROZEN_WORKER_TOOLS,
                 tool_choice="none",
-                requested_max_tokens=max_output_tokens,
+                requested_max_tokens=synth_max_tok,
+                soft_total_deadline_s=(270.0 if conn_factory is None else None),
+                allow_partial_text_salvage=True,
+                advisory_effort_override=synth_eff,
                 conn_factory=conn_factory,
             )
             content_txt = (sse_fin.content or "").strip() or "Reached max_react_steps without final text."
@@ -2602,26 +2701,16 @@ def run_master_worker_ticket(
         tracker.finish_task(task_id, ok=False, error=str(exc))
         if audit_logger is not None:
             audit_logger.record(
-                category="CALL_OK",
-                event_type="dispatch_ticket_completed",
+                category="FAULT",
+                event_type="dispatch_unhandled_exception",
                 channel=cur_model,
                 task_id=task_id,
-                summary=(
-                    f"[{cur_model}] 子代理工单完结 PASS (步数={steps_consumed}, 档位={last_effective_effort}, "
-                    f"TTFT={first_ttft_ms}ms, 耗时={round(elapsed_ms/1000.0, 1)}s, "
-                    f"KV命中={round(float(final_telemetry.get('cache_hit_ratio') or 0)*100, 1)}%)"
-                ),
+                summary=f"[{cur_model}] 子代理调度器异常终止: {type(exc).__name__}: {str(exc)[:140]}",
                 details={
                     "initial_model": init_spec.canonical_id,
-                    "final_model": cur_model,
-                    "steps_consumed": steps_consumed,
-                    "effective_effort": last_effective_effort,
-                    "escalation_hops": escalation_hops,
-                    "ttft_ms": first_ttft_ms,
-                    "elapsed_ms": elapsed_ms,
-                    "kv_hit_ratio": final_telemetry.get("cache_hit_ratio"),
-                    "reasoning_tokens": final_telemetry.get("reasoning_tokens"),
-                    "output_tokens": final_telemetry.get("total_output_tokens"),
+                    "current_model": cur_model,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc)[:300],
                 },
             )
         if on_state_change_cb:

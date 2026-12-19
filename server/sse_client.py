@@ -194,6 +194,7 @@ class ChannelCapabilities:
     supports_vision: Optional[bool] = None
     non_sticky_key_pool: bool = False
     cot_truncated_seen: bool = False
+    upstream_300s_wall_seen: bool = False
     last_ttft_ms: Optional[int] = None
     max_tokens_cap: Optional[int] = None
 
@@ -626,6 +627,31 @@ def _build_soft_deadline_fault(
     )
 
 
+_UPSTREAM_STREAM_WALL_MARKERS: Tuple[str, ...] = (
+    "context deadline exceeded",
+    "client.timeout",
+    "while reading body",
+    "context cancellation while reading",
+    "stream timeout",
+    "gateway timeout",
+    "deadline_exceeded",
+)
+
+
+def _is_upstream_stream_wall_timeout(err_text: str, elapsed_s: float, proved_alive: bool) -> bool:
+    """
+    Detects when an upstream Go/Rust proxy (e.g. `http.Client{Timeout: 300 * time.Second}`)
+    forcibly severs an actively streaming `/v1/responses` or `/chat/completions` connection
+    after the channel already returned `HTTP 200` and delivered live semantic/CoT tokens.
+    """
+    if not proved_alive:
+        return False
+    low = (err_text or "").lower()
+    if any(m in low for m in _UPSTREAM_STREAM_WALL_MARKERS):
+        return True
+    return elapsed_s >= 235.0
+
+
 def _execute_single_sse_attempt(
     *,
     base_url: str,
@@ -677,6 +703,7 @@ def _execute_single_sse_attempt(
         rem_connect = ttft_timeout_s - (time.monotonic() - t_start)
         if rem_connect <= 0:
             raise socket.timeout("ttft_timeout before request write")
+        conn.timeout = rem_connect
         _set_active_socket_timeout(conn, None, rem_connect)
 
         conn.request("POST", path, body=body_bytes, headers=headers)
@@ -1407,6 +1434,7 @@ def _execute_responses_sse_attempt(
         rem_connect = ttft_timeout_s - (time.monotonic() - t_start)
         if rem_connect <= 0:
             raise socket.timeout("ttft_timeout before request write")
+        conn.timeout = rem_connect
         _set_active_socket_timeout(conn, None, rem_connect)
 
         conn.request("POST", path, body=body_bytes, headers=headers)
@@ -1482,17 +1510,22 @@ def _execute_responses_sse_attempt(
         done_reasoning_fallback: List[str] = []
         tc_accum: Dict[int, Dict[str, Any]] = {}
         finish_reason = ""
+        incomplete_reason = ""
         usage_obj: Optional[Dict[str, Any]] = None
         completed_output_items: List[Any] = []
         saw_done = False
         saw_response_event = False
         non_sse_buffer: List[str] = []
-        active_reasoning_lease_s = max(chunk_idle_timeout_s, 95.0)
+        active_reasoning_lease_s = max(chunk_idle_timeout_s, 135.0)
 
         def _try_salvage_streamed_text(note_tag: str, tail_notice: str) -> Optional[SSEResult]:
             if not allow_partial_text_salvage or tc_accum:
                 return None
             txt_so_far = "".join(content_parts or done_text_fallback).strip()
+            if len(txt_so_far) < 80 and commentary_parts:
+                comm_cand = "".join(commentary_parts).strip()
+                if len(comm_cand) >= 120:
+                    txt_so_far = comm_cand
             if len(txt_so_far) < 80:
                 return None
             r_so_far = "".join(reasoning_parts or done_reasoning_fallback)
@@ -1637,7 +1670,30 @@ def _execute_responses_sse_attempt(
             try:
                 chunk = json.loads(data_str)
             except Exception as exc:
-                elapsed_ms = int(round((time.monotonic() - t_start) * 1000))
+                salvaged = _try_salvage_streamed_text(
+                    "mid_frame_cutoff_salvaged",
+                    "> *(流式保护：上游中转网关在长连接时限处截断末尾帧，已无损保留上述已接收正文)*",
+                )
+                if salvaged is not None:
+                    return 200, None, salvaged
+                elapsed_s = time.monotonic() - t_start
+                elapsed_ms = int(round(elapsed_s * 1000))
+                proved_alive = (
+                    (ttft_ms is not None)
+                    or saw_in_progress
+                    or bool(reasoning_parts)
+                    or bool(commentary_parts)
+                    or bool(content_parts)
+                )
+                if _is_upstream_stream_wall_timeout(str(exc), elapsed_s, proved_alive):
+                    fault = _build_soft_deadline_fault(
+                        soft_total_deadline_s=round(elapsed_s, 1),
+                        proved_alive_cot=True,
+                        endpoint_label="Responses SSE (upstream stream wall)",
+                    )
+                    return 200, None, SSEResult(
+                        False, 200, actual_model, "", "".join(reasoning_parts), [], "", {}, False, ttft_ms, elapsed_ms, fault
+                    )
                 fault = FaultClassification(
                     bucket="CHANNEL_FAULT",
                     weight=1.0,
@@ -1660,9 +1716,26 @@ def _execute_responses_sse_attempt(
                 )
                 if salvaged is not None:
                     return 200, None, salvaged
-                elapsed_ms = int(round((time.monotonic() - t_start) * 1000))
+                elapsed_s = time.monotonic() - t_start
+                elapsed_ms = int(round(elapsed_s * 1000))
                 err_obj = chunk.get("error") or ((chunk.get("response") or {}).get("error")) or chunk
                 err_txt = json.dumps(err_obj, ensure_ascii=False)
+                proved_alive = (
+                    (ttft_ms is not None)
+                    or saw_in_progress
+                    or bool(reasoning_parts)
+                    or bool(commentary_parts)
+                    or bool(content_parts)
+                )
+                if _is_upstream_stream_wall_timeout(err_txt, elapsed_s, proved_alive):
+                    fault = _build_soft_deadline_fault(
+                        soft_total_deadline_s=round(elapsed_s, 1),
+                        proved_alive_cot=True,
+                        endpoint_label="Responses SSE (upstream stream wall)",
+                    )
+                    return 200, None, SSEResult(
+                        False, 200, actual_model, "", "".join(reasoning_parts), [], "", {}, False, ttft_ms, elapsed_ms, fault
+                    )
                 fault = classify_http_or_stream_error(200, err_txt, "sse_inband_error")
                 return 200, None, SSEResult(False, 200, actual_model, "", "", [], "", {}, False, ttft_ms, elapsed_ms, fault)
 
@@ -1797,6 +1870,7 @@ def _execute_responses_sse_attempt(
                     completed_output_items = resp_obj["output"]
                 if ev_type == "response.incomplete":
                     inc_r = str(((resp_obj.get("incomplete_details") or {}).get("reason")) or "")
+                    incomplete_reason = inc_r
                     finish_reason = "length" if inc_r == "max_output_tokens" else "incomplete"
                 else:
                     finish_reason = "tool_calls" if tc_accum else "stop"
@@ -1863,6 +1937,22 @@ def _execute_responses_sse_attempt(
             )
             if salvaged is not None:
                 return 200, None, salvaged
+            proved_alive = (
+                (ttft_ms is not None)
+                or saw_in_progress
+                or bool(reasoning_parts)
+                or bool(commentary_parts)
+                or bool(content_parts)
+            )
+            if _is_upstream_stream_wall_timeout("premature_eof", elapsed_ms / 1000.0, proved_alive):
+                fault = _build_soft_deadline_fault(
+                    soft_total_deadline_s=round(elapsed_ms / 1000.0, 1),
+                    proved_alive_cot=True,
+                    endpoint_label="Responses SSE (upstream stream wall)",
+                )
+                return 200, None, SSEResult(
+                    False, 200, actual_model, "", "".join(reasoning_parts), [], finish_reason, {}, False, ttft_ms, elapsed_ms, fault
+                )
             fault = FaultClassification(
                 bucket="CHANNEL_FAULT",
                 weight=1.0,
@@ -1899,6 +1989,14 @@ def _execute_responses_sse_attempt(
             usage=usage_obj,
             is_anchor_prewarm=is_anchor_prewarm,
         )
+        if fault.bucket != "NONE" and finish_reason == "incomplete":
+            proved_alive = (ttft_ms is not None) or saw_in_progress or bool(full_reasoning)
+            if _is_upstream_stream_wall_timeout(incomplete_reason, elapsed_ms / 1000.0, proved_alive):
+                fault = _build_soft_deadline_fault(
+                    soft_total_deadline_s=round(elapsed_ms / 1000.0, 1),
+                    proved_alive_cot=True,
+                    endpoint_label="Responses SSE (incomplete stream wall)",
+                )
         est = usage_obj is None
         final_usage = usage_obj if usage_obj is not None else _estimate_usage(
             orig_messages, full_content, full_reasoning, assembled_tcs
@@ -1946,6 +2044,41 @@ def _execute_responses_sse_attempt(
                 conn.close()
             except Exception:
                 pass
+
+
+def _compute_responses_live_ttft_budget(
+    *,
+    base_ttft_s: float,
+    messages: List[Dict[str, Any]],
+    is_ping: bool,
+    strict_override: bool,
+    has_mock_conn: bool,
+    soft_total_deadline_s: Optional[float],
+) -> float:
+    """
+    Computes the Phase-1 TTFT deadline for `/v1/responses`:
+      - Preserves exact `base_ttft_s` whenever `strict_override` or `has_mock_conn` is True (AC 3),
+        or on `is_ping=True` (`G0` quick health probe: `max(base_ttft_s, 75.0)`).
+      - On live non-ping `/v1/responses` calls (`127.0.0.1:15721` CC Switch proxy defaults to
+        `streaming_first_byte_timeout = 60s` with `max_retries = 3`), grants a 2-attempt handshake
+        grace window (`125.0s` base, scaling up to `155.0s` for large `>8K`-token file attachments)
+        so CC Switch's internal Retry #2 after a 60s upstream prefill stall is never prematurely
+        severed at `75.0s`.
+    """
+    if strict_override or has_mock_conn:
+        return base_ttft_s
+    if is_ping:
+        return max(base_ttft_s, 75.0)
+    try:
+        est_chars = sum(len(json.dumps(m, ensure_ascii=False)) for m in (messages or []))
+    except Exception:
+        est_chars = 0
+    est_tokens = est_chars // 4
+    extra_prefill_s = min(30.0, max(0.0, (est_tokens - 8_000) / 600.0)) if est_tokens > 8_000 else 0.0
+    budget = max(base_ttft_s, 125.0 + extra_prefill_s)
+    if soft_total_deadline_s is not None and soft_total_deadline_s > 30.0:
+        budget = min(budget, max(base_ttft_s, soft_total_deadline_s - 25.0))
+    return round(budget, 1)
 
 
 def call_whitelist_sse(
@@ -2034,8 +2167,16 @@ def call_whitelist_sse(
                 explicit_max_tokens=requested_max_tokens,
                 include_max_output_tokens=include_resp_max_tok,
             )
-            resp_ttft_s = ttft_s if strict_override else max(ttft_s, 65.0)
+            resp_ttft_s = _compute_responses_live_ttft_budget(
+                base_ttft_s=ttft_s,
+                messages=messages,
+                is_ping=is_ping,
+                strict_override=strict_override,
+                has_mock_conn=(conn_factory is not None),
+                soft_total_deadline_s=soft_total_deadline_s,
+            )
             audit_meta["wire_endpoint"] = "/v1/responses"
+            audit_meta["effective_ttft_budget_s"] = resp_ttft_s
             status, err_dict, sse_res = _execute_responses_sse_attempt(
                 base_url=base_url,
                 api_key=api_key,
@@ -2068,6 +2209,21 @@ def call_whitelist_sse(
             )
 
         if sse_res is not None:
+            if sse_res.fault.reason_code == "heavy_cot_deadline_exceeded":
+                profile_store.update(spec.canonical_id, upstream_300s_wall_seen=True)
+                # Same-channel Codex effort self-heal: if `"ultra"`/`"max"` hit the upstream 300s Go relay
+                # stream wall on a live gateway, retry once at Codex-standard `"high"` on the SAME Astra model!
+                if (
+                    _attempt == 0
+                    and conn_factory is None
+                    and spec.family == "gpt_astra"
+                    and payload.get("reasoning_effort") in ("ultra", "max")
+                ):
+                    payload["reasoning_effort"] = "high"
+                    audit_meta["effective_effort"] = "high"
+                    healed.append("healed_300s_wall_effort_max_to_high")
+                    continue
+
             # One-shot jittered retry on transient upstream OpenAI/relay "currently overloaded" before first token
             if (
                 not sse_res.ok

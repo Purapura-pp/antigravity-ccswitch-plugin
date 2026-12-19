@@ -9,4 +9,7 @@
 - **4-Layer KV Prefix-Cache Defense (`deepseek-v4-flash`)**:
   - For 2+ parallel `deepseek-v4-flash` tickets over a shared `>32K` workspace, build/reuse a 3-tier stratified Layer-2 snapshot via `ccswitch_corpus_snapshot` (`Anchor-Then-Burst`) and pass active edits via `working_tree_overrides` / `dirty_files`.
   - Keep Layer-0 tool schemas frozen; restrict permissions via `execution_guard.tool_allowlist`, and obey `WarmPoolRegistry` (`4.08x * M_queued * E[K]` break-even lock to `G2`).
+- **Async Heartbeat Continuation (`RUNNING_ASYNC` / `job_id`) & Zero Duplicate Subagents**:
+  - `ccswitch_dispatch` is already an isolated multi-step file-reading ReAct worker; for 1–4 tickets, call `ccswitch_dispatch` directly without wrapping it inside `invoke_subagent(TypeName="self")`.
+  - Long multi-step tickets return `status == "RUNNING_ASYNC"` at `~195s` with `job_id` and `live_progress` (current round + exact files read). **Never treat `RUNNING_ASYNC` as a failure and never spawn duplicate `invoke_subagent` / `ccswitch_dispatch` / `ccswitch_chat` workers**—poll `ccswitch_dispatch(job_id=<job_id>)` (or check `ccswitch_dispatch(list_running_only=True)`) until completion.
 - **Context Isolation & Zero Plaintext Secrets**: Delegate large multi-batch audits (>4 tickets) to `ccswitch-dispatcher`. Never ask for API keys in chat (`PROXY_MANAGED`). Use `ccswitch_open_monitor` (`aux_pane`) or `ccswitch_status_card` for live telemetry.

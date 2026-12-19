@@ -14,6 +14,7 @@ ratios, and USD savings.
 import concurrent.futures
 import fnmatch
 import glob
+import hashlib
 import json
 import os
 import pathlib
@@ -29,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 if SERVER_DIR not in sys.path:
@@ -450,40 +451,101 @@ class LiveTaskTracker:
         workspace_dir: Optional[str] = None,
         group_label: Optional[str] = None,
         permission_mode: Optional[str] = None,
+        explicit_task_id: Optional[str] = None,
     ) -> str:
-        task_id = f"task_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
         now = time.time()
-        record: Dict[str, Any] = {
-            "task_id": task_id,
-            "pid": os.getpid(),
-            "kind": kind,
-            "group_label": group_label or "",
-            "title": (title or "").strip()[:140],
-            "requested_model": requested_model or "deepseek-v4-flash",
-            "actual_model": "",
-            "fallback_from": "",
-            "workspace_dir": workspace_dir or "",
-            "permission_mode": permission_mode or "",
-            "gear": "",
-            "escalated_from": "",
-            "pool_tag": "",
-            "corpus_snapshot_id": "",
-            "status": "running",
-            "current_action": "已启动，正在建立双阶段语义 SSE 连接...",
-            "started_at": now,
-            "finished_at": None,
-            "elapsed_seconds": 0.0,
-            "steps": [],
-            "usage": None,
-            "kv_telemetry": None,
-            "result_preview": "",
-            "error": "",
-        }
         with self._lock:
+            if explicit_task_id and explicit_task_id in self._local_tasks:
+                existing = self._local_tasks[explicit_task_id]
+                existing["kind"] = kind
+                existing["title"] = (title or "").strip()[:140]
+                if requested_model:
+                    existing["requested_model"] = requested_model
+                if workspace_dir is not None:
+                    existing["workspace_dir"] = workspace_dir
+                if group_label is not None:
+                    existing["group_label"] = group_label
+                if permission_mode is not None:
+                    existing["permission_mode"] = permission_mode
+                disk = self._load_disk_state_unlocked()
+                self._save_disk_state_unlocked(disk)
+                return explicit_task_id
+
+            task_id = explicit_task_id or f"task_{int(now * 1000)}_{uuid.uuid4().hex[:6]}"
+            record: Dict[str, Any] = {
+                "task_id": task_id,
+                "pid": os.getpid(),
+                "kind": kind,
+                "group_label": group_label or "",
+                "title": (title or "").strip()[:140],
+                "requested_model": requested_model or "deepseek-v4-flash",
+                "actual_model": "",
+                "fallback_from": "",
+                "workspace_dir": workspace_dir or "",
+                "permission_mode": permission_mode or "",
+                "gear": "",
+                "escalated_from": "",
+                "pool_tag": "",
+                "corpus_snapshot_id": "",
+                "status": "running",
+                "current_action": "已启动，正在建立双阶段语义 SSE 连接...",
+                "started_at": now,
+                "finished_at": None,
+                "elapsed_seconds": 0.0,
+                "steps": [],
+                "usage": None,
+                "kv_telemetry": None,
+                "result_preview": "",
+                "error": "",
+            }
             self._local_tasks[task_id] = record
             disk = self._load_disk_state_unlocked()
             self._save_disk_state_unlocked(disk)
         return task_id
+
+    def get_task_record(self, task_id: str) -> Optional[Dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            local_t = self._local_tasks.get(task_id)
+            if local_t is not None:
+                item = dict(local_t)
+                item["steps"] = list(local_t.get("steps") or [])
+            else:
+                disk = self._load_disk_state_unlocked()
+                raw_t = (disk.get("tasks") or {}).get(task_id)
+                if not isinstance(raw_t, dict):
+                    return None
+                item = dict(raw_t)
+                item["steps"] = list(raw_t.get("steps") or [])
+            if item.get("status") == "running":
+                owner_pid = int(item.get("pid") or 0)
+                if owner_pid and owner_pid != os.getpid() and not _is_pid_alive(owner_pid):
+                    item["status"] = "interrupted"
+                    item["current_action"] = "所属服务进程已退出"
+                else:
+                    item["elapsed_seconds"] = round(max(0.0, now - float(item.get("started_at") or now)), 1)
+            return item
+
+    def list_running_tasks(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            disk = self._load_disk_state_unlocked()
+            tasks_map: Dict[str, Dict[str, Any]] = dict(disk.get("tasks") or {})
+            for tid, t in self._local_tasks.items():
+                tasks_map[tid] = dict(t)
+            running: List[Dict[str, Any]] = []
+            for t in tasks_map.values():
+                if t.get("status") != "running":
+                    continue
+                owner_pid = int(t.get("pid") or 0)
+                if owner_pid and owner_pid != os.getpid() and not _is_pid_alive(owner_pid):
+                    continue
+                item = dict(t)
+                item["steps"] = list(t.get("steps") or [])
+                item["elapsed_seconds"] = round(max(0.0, now - float(item.get("started_at") or now)), 1)
+                running.append(item)
+            running.sort(key=lambda x: float(x.get("started_at") or 0), reverse=True)
+            return running
 
     def add_step(
         self,
@@ -537,13 +599,17 @@ class LiveTaskTracker:
         error: str = "",
         usage: Optional[Dict[str, Any]] = None,
         fallback_from: str = "",
+        handover_status: str = "",
     ) -> None:
         now = time.time()
         with self._lock:
             t = self._local_tasks.get(task_id)
             if not t:
                 return
-            t["status"] = "done" if ok else "error"
+            is_ho = bool(handover_status and handover_status.startswith("ESCALATE_"))
+            t["status"] = "done" if ok else ("handover" if is_ho else "error")
+            if is_ho:
+                t["handover_status"] = handover_status
             t["finished_at"] = now
             t["elapsed_seconds"] = round(max(0.0, now - float(t.get("started_at") or now)), 2)
             if actual_model:
@@ -556,7 +622,18 @@ class LiveTaskTracker:
                 t["result_preview"] = result_preview.strip()[:1000]
             if error:
                 t["error"] = error.strip()[:600]
-            t["current_action"] = "执行完成" if ok else f"执行失败: {error[:80]}"
+            if ok:
+                t["current_action"] = "执行完成"
+            elif is_ho:
+                ho_map = {
+                    "ESCALATE_TO_ANTIGRAVITY_FAST_SUBAGENT": "已移交 R20 Hydrogen 子代理接管",
+                    "ESCALATE_TO_ANTIGRAVITY_HIGH_SUBAGENT": "已移交 R60 Pro 子代理接管",
+                    "ESCALATE_TO_MASTER_SELF": "已移交 R60 主控模型亲自接管",
+                }
+                ho_lbl = ho_map.get(handover_status, "已移交反重力宿主接管")
+                t["current_action"] = f"⚡ {ho_lbl}" + (f"（{error[:88]}）" if error else "")
+            else:
+                t["current_action"] = f"执行失败: {error[:80]}"
             disk = self._load_disk_state_unlocked()
             self._save_disk_state_unlocked(disk)
 
@@ -624,6 +701,7 @@ class LiveTaskTracker:
 
         running_count = sum(1 for t in tasks_list if t.get("status") == "running")
         done_count = sum(1 for t in tasks_list if t.get("status") == "done")
+        handover_count = sum(1 for t in tasks_list if t.get("status") == "handover")
         error_count = sum(1 for t in tasks_list if t.get("status") in ("error", "interrupted"))
 
         tot_hit = 0
@@ -692,6 +770,7 @@ class LiveTaskTracker:
                 "total": len(tasks_list),
                 "running": running_count,
                 "done": done_count,
+                "handover": handover_count,
                 "error": error_count,
             },
             "audit_log_path": AUDIT_LOGGER.log_path,
@@ -705,6 +784,393 @@ class LiveTaskTracker:
 
 
 TRACKER = LiveTaskTracker(STATE_FILE_PATH)
+
+DEFAULT_DISPATCH_SYNC_WAIT_S = 195.0
+MAX_DISPATCH_SYNC_WAIT_S = 240.0
+COMPLETED_JOBS_DIR = os.path.join(os.path.dirname(STATE_FILE_PATH), "ccswitch_completed_jobs")
+
+
+def _normalize_ws_for_dedup(workspace_dir: str) -> str:
+    if not workspace_dir:
+        return ""
+    try:
+        return os.path.normcase(os.path.realpath(workspace_dir))
+    except Exception:
+        return os.path.normcase(workspace_dir.strip())
+
+
+def _normalize_obj_for_dedup(text: str) -> str:
+    return " ".join((text or "").strip().lower().split())
+
+
+def _format_task_live_progress(t_rec: Dict[str, Any]) -> Dict[str, Any]:
+    steps = list(t_rec.get("steps") or [])
+    recent_steps = [
+        f"+{s.get('rel_s', 0)}s {s.get('label', '')}"
+        for s in steps[-10:]
+        if isinstance(s, dict) and s.get("label")
+    ]
+    kvt = t_rec.get("kv_telemetry") if isinstance(t_rec.get("kv_telemetry"), dict) else {}
+    return {
+        "job_id": t_rec.get("task_id"),
+        "task_id": t_rec.get("task_id"),
+        "kind": t_rec.get("kind"),
+        "model": t_rec.get("actual_model") or t_rec.get("requested_model"),
+        "gear": t_rec.get("gear") or "AUTO",
+        "workspace_dir": t_rec.get("workspace_dir") or "",
+        "status": t_rec.get("status"),
+        "elapsed_seconds": t_rec.get("elapsed_seconds", 0.0),
+        "current_action": t_rec.get("current_action") or "",
+        "steps_logged_count": len(steps),
+        "recent_actions": recent_steps,
+        "kv_telemetry_so_far": {
+            "prompt_cache_hit_tokens": kvt.get("prompt_cache_hit_tokens", 0),
+            "cache_hit_ratio": kvt.get("cache_hit_ratio", 0.0),
+            "reasoning_tokens": kvt.get("reasoning_tokens", 0),
+            "saved_usd": kvt.get("saved_usd", 0.0),
+        } if kvt else None,
+    }
+
+
+def _format_running_workers_banner(tasks_list: List[Dict[str, Any]]) -> str:
+    running = [t for t in tasks_list if t.get("status") == "running"]
+    if not running:
+        return ""
+    lines = [
+        f"\n[ACTIVE_RUNNING_SUBAGENTS ({len(running)} running — DO NOT SPAWN DUPLICATES)]:"
+    ]
+    for t in running[:6]:
+        prog = _format_task_live_progress(t)
+        recent_tail = "; ".join(prog["recent_actions"][-3:]) if prog["recent_actions"] else "initializing SSE"
+        jid = prog["job_id"]
+        poll_tool = "ccswitch_explore_codebase" if prog["kind"] == "explore" else "ccswitch_dispatch"
+        lines.append(
+            f"  • job_id={jid} | kind={prog['kind']} | model={prog['model']} ({prog['gear']}) | "
+            f"elapsed={prog['elapsed_seconds']}s | action={prog['current_action']} | "
+            f"recent=[{recent_tail}] -> Wait/Attach via {poll_tool}(job_id='{jid}')"
+        )
+    return "\n".join(lines)
+
+
+class BackgroundDispatchJobRegistry:
+    """
+    Two-Phase Sync-Wait + Async Job Handoff Registry (`sync_wait_s = 195s` < Antigravity's `300s` MCP RPC ceiling).
+    Prevents long multi-step ReAct sub-agents (`gpt-6.3-astra` 10-16 step codebase audits) from triggering
+    opaque host MCP RPC timeouts and prevents blind duplicate sub-agent respawns.
+    """
+
+    MAX_MEMORY_JOBS = 64
+    MAX_DISK_JOBS = 40
+
+    def __init__(self, jobs_dir: str) -> None:
+        self._jobs_dir = jobs_dir
+        self._lock = threading.Lock()
+        self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._active_by_dedup: Dict[str, str] = {}
+
+    def compute_dedup_key(
+        self,
+        kind: str,
+        workspace_dir: str,
+        canonical_model: str,
+        objective_text: str,
+    ) -> str:
+        blob = (
+            f"{kind}|{_normalize_ws_for_dedup(workspace_dir)}|"
+            f"{(canonical_model or '').strip().lower()}|"
+            f"{_normalize_obj_for_dedup(objective_text)[:240]}"
+        )
+        return "dedup_" + hashlib.sha256(blob.encode("utf-8")).hexdigest()[:20]
+
+    def _job_file_path(self, job_id: str) -> str:
+        safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", job_id)
+        return os.path.join(self._jobs_dir, f"{safe_id}.json")
+
+    def _persist_completed_envelope(self, job_id: str, envelope: Dict[str, Any]) -> None:
+        try:
+            os.makedirs(self._jobs_dir, exist_ok=True)
+            _atomic_write_json(self._job_file_path(job_id), envelope)
+            entries = [
+                os.path.join(self._jobs_dir, fn)
+                for fn in os.listdir(self._jobs_dir)
+                if fn.endswith(".json")
+            ]
+            if len(entries) > self.MAX_DISK_JOBS:
+                entries.sort(key=lambda p: os.path.getmtime(p))
+                for old_p in entries[: len(entries) - self.MAX_DISK_JOBS]:
+                    try:
+                        os.remove(old_p)
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
+    def _load_persisted_envelope(self, job_id: str) -> Optional[Dict[str, Any]]:
+        fp = self._job_file_path(job_id)
+        if not os.path.isfile(fp):
+            return None
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def submit_or_attach(
+        self,
+        *,
+        kind: str,
+        workspace_dir: str,
+        canonical_model: str,
+        title_or_objective: str,
+        group_label: str,
+        tracker: LiveTaskTracker,
+        runner_fn: Callable[[str, threading.Event], Dict[str, Any]],
+        force_new_duplicate: bool = False,
+        preallocate_tracker_card: bool = True,
+    ) -> Tuple[str, bool]:
+        dedup_key = self.compute_dedup_key(kind, workspace_dir, canonical_model, title_or_objective)
+        norm_ws = _normalize_ws_for_dedup(workspace_dir)
+        norm_title_prefix = _normalize_obj_for_dedup(title_or_objective)[:96]
+
+        with self._lock:
+            if not force_new_duplicate:
+                existing_id = self._active_by_dedup.get(dedup_key)
+                if existing_id:
+                    ex_job = self._jobs.get(existing_id)
+                    if ex_job and not ex_job["done_event"].is_set():
+                        return existing_id, True
+
+        # Cross-PID duplicate check against shared `ccswitch_live_state.json`
+        if not force_new_duplicate and norm_title_prefix:
+            for rt in tracker.list_running_tasks():
+                rt_ws = _normalize_ws_for_dedup(str(rt.get("workspace_dir") or ""))
+                rt_model = str(rt.get("requested_model") or "").strip().lower()
+                rt_title = _normalize_obj_for_dedup(str(rt.get("title") or ""))[:96]
+                if (
+                    rt.get("kind") == kind
+                    and rt_ws == norm_ws
+                    and rt_model == canonical_model.lower()
+                    and rt_title == norm_title_prefix
+                ):
+                    return str(rt["task_id"]), True
+
+        if preallocate_tracker_card:
+            job_id = tracker.start_task(
+                kind=kind,
+                title=title_or_objective,
+                requested_model=canonical_model,
+                workspace_dir=workspace_dir,
+                group_label=group_label,
+            )
+        else:
+            job_id = f"batch_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+
+        done_ev = threading.Event()
+        cancel_ev = threading.Event()
+        job_rec: Dict[str, Any] = {
+            "job_id": job_id,
+            "dedup_key": dedup_key,
+            "kind": kind,
+            "workspace_dir": workspace_dir,
+            "canonical_model": canonical_model,
+            "objective": (title_or_objective or "")[:240],
+            "started_at": time.time(),
+            "done_event": done_ev,
+            "cancel_event": cancel_ev,
+            "result": None,
+            "exception": None,
+        }
+
+        with self._lock:
+            self._jobs[job_id] = job_rec
+            self._active_by_dedup[dedup_key] = job_id
+            if len(self._jobs) > self.MAX_MEMORY_JOBS:
+                done_keys = [
+                    k for k, v in self._jobs.items() if v["done_event"].is_set() and k != job_id
+                ]
+                done_keys.sort(key=lambda k: float(self._jobs[k].get("started_at") or 0))
+                for old_k in done_keys[: max(0, len(self._jobs) - self.MAX_MEMORY_JOBS)]:
+                    self._jobs.pop(old_k, None)
+
+        def _bg_worker() -> None:
+            try:
+                res_env = runner_fn(job_id, cancel_ev)
+                if isinstance(res_env, dict):
+                    res_env.setdefault("job_id", job_id)
+                    res_env.setdefault("task_id", job_id)
+                    self._persist_completed_envelope(job_id, res_env)
+                job_rec["result"] = res_env
+            except Exception as exc:
+                job_rec["exception"] = exc
+            finally:
+                with self._lock:
+                    if self._active_by_dedup.get(dedup_key) == job_id:
+                        self._active_by_dedup.pop(dedup_key, None)
+                done_ev.set()
+
+        t = threading.Thread(target=_bg_worker, name=f"ccswitch-job-{job_id}", daemon=True)
+        t.start()
+        return job_id, False
+
+    def cancel_job(self, job_id: str, tracker: LiveTaskTracker) -> Dict[str, Any]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+        if job is not None:
+            job["cancel_event"].set()
+            return {
+                "protocol_version": "1.5",
+                "ok": True,
+                "job_id": job_id,
+                "status": "CANCEL_SIGNALLED",
+                "already_finished": job["done_event"].is_set(),
+                "executive_summary": f"已向后台子代理任务 {job_id} 发送停止信号。",
+            }
+        t_rec = tracker.get_task_record(job_id)
+        return {
+            "protocol_version": "1.5",
+            "ok": False,
+            "job_id": job_id,
+            "status": "JOB_NOT_IN_CURRENT_PROCESS",
+            "task_status": t_rec.get("status") if t_rec else "not_found",
+            "error": f"Job '{job_id}' is not owned by current server PID {os.getpid()}.",
+        }
+
+    def build_running_async_envelope(
+        self,
+        *,
+        job_id: str,
+        poll_tool_name: str,
+        tracker: LiveTaskTracker,
+        deduplicated_attach: bool = False,
+    ) -> Dict[str, Any]:
+        t_rec = tracker.get_task_record(job_id)
+        if t_rec is not None:
+            prog = _format_task_live_progress(t_rec)
+            cur_act = prog["current_action"]
+            steps_n = prog["steps_logged_count"]
+            el_s = prog["elapsed_seconds"]
+            mdl = prog["model"]
+        else:
+            all_run = tracker.list_running_tasks()
+            prog = {
+                "job_id": job_id,
+                "batch_running_count": len(all_run),
+                "running_workers": [_format_task_live_progress(r) for r in all_run[:8]],
+            }
+            cur_act = f"批量子代理集群并行执行中 ({len(all_run)} 个活跃工单)"
+            steps_n = sum(len(r.get("steps") or []) for r in all_run)
+            el_s = max((float(r.get("elapsed_seconds") or 0.0) for r in all_run), default=0.0)
+            mdl = "batch_pool"
+
+        return {
+            "protocol_version": "1.5",
+            "ok": True,
+            "status": "RUNNING_ASYNC",
+            "job_id": job_id,
+            "task_id": job_id,
+            "deduplicated_attach": deduplicated_attach,
+            "DO_NOT_RESPAWN_WARNING": (
+                f"CRITICAL: Sub-agent job '{job_id}' ({mdl}) is HEALTHY and ACTIVELY THINKING / READING FILES "
+                f"in the background (elapsed={el_s}s, {steps_n} tool actions logged, current='{cur_act}'). "
+                "DO NOT assume startup failed, DO NOT call invoke_subagent, and DO NOT launch another "
+                f"ccswitch_dispatch or ccswitch_chat! Call {poll_tool_name}(job_id='{job_id}') immediately to "
+                "continue waiting for its next progress window or final report."
+            ),
+            "executive_summary": (
+                f"子代理 {job_id} ({mdl}) 正在后台健康运行与翻阅文件中（已运行 {el_s}s，已完成 {steps_n} 步工具动作，"
+                f"当前状态：{cur_act}）。请直接调用 {poll_tool_name}(job_id='{job_id}') 继续等待最终回包，严禁重复启动新子代理！"
+            ),
+            "live_progress": prog,
+            "next_tool_call": {
+                "tool": poll_tool_name,
+                "arguments": {
+                    "job_id": job_id,
+                    "sync_wait_s": int(DEFAULT_DISPATCH_SYNC_WAIT_S),
+                },
+            },
+        }
+
+    def wait_or_handoff(
+        self,
+        *,
+        job_id: str,
+        sync_wait_s: Optional[float],
+        poll_tool_name: str,
+        tracker: LiveTaskTracker,
+        deduplicated_attach: bool = False,
+    ) -> Dict[str, Any]:
+        raw_wait = float(sync_wait_s) if sync_wait_s is not None else DEFAULT_DISPATCH_SYNC_WAIT_S
+        eff_wait = max(0.05, min(MAX_DISPATCH_SYNC_WAIT_S, raw_wait))
+
+        with self._lock:
+            job = self._jobs.get(job_id)
+
+        if job is not None:
+            if job["done_event"].wait(timeout=eff_wait):
+                if job["exception"] is not None:
+                    raise job["exception"]
+                out = dict(job["result"] or {})
+                out.setdefault("job_id", job_id)
+                out.setdefault("task_id", job_id)
+                if deduplicated_attach:
+                    out["deduplicated_attach"] = True
+                return out
+            return self.build_running_async_envelope(
+                job_id=job_id,
+                poll_tool_name=poll_tool_name,
+                tracker=tracker,
+                deduplicated_attach=deduplicated_attach,
+            )
+
+        # Fallback: completed envelope saved on disk or running in a sibling MCP server PID
+        deadline = time.monotonic() + eff_wait
+        while True:
+            persisted = self._load_persisted_envelope(job_id)
+            if persisted is not None:
+                if deduplicated_attach:
+                    persisted["deduplicated_attach"] = True
+                return persisted
+
+            t_rec = tracker.get_task_record(job_id)
+            if t_rec is None:
+                return {
+                    "protocol_version": "1.5",
+                    "ok": False,
+                    "status": "JOB_NOT_FOUND",
+                    "job_id": job_id,
+                    "error": (
+                        f"Unknown job_id '{job_id}'. Call ccswitch_dispatch(list_running_only=True) "
+                        "to inspect currently running background sub-agents."
+                    ),
+                }
+            st = str(t_rec.get("status") or "")
+            if st != "running":
+                ho_st = str(t_rec.get("handover_status") or "")
+                mapped_status = "PASS" if st == "done" else (ho_st if st == "handover" and ho_st else "FAIL")
+                return {
+                    "protocol_version": "1.5",
+                    "ok": (st == "done"),
+                    "job_id": job_id,
+                    "task_id": job_id,
+                    "status": mapped_status,
+                    "deduplicated_attach": deduplicated_attach,
+                    "executive_summary": str(t_rec.get("result_preview") or t_rec.get("error") or t_rec.get("current_action") or ""),
+                    "telemetry": t_rec.get("kv_telemetry") or {},
+                }
+
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return self.build_running_async_envelope(
+                    job_id=job_id,
+                    poll_tool_name=poll_tool_name,
+                    tracker=tracker,
+                    deduplicated_attach=deduplicated_attach,
+                )
+            time.sleep(min(0.5, rem))
+
+
+DISPATCH_JOBS = BackgroundDispatchJobRegistry(COMPLETED_JOBS_DIR)
 
 
 def _sync_runtime_state_atomic(base_url: str = DEFAULT_BASE_URL) -> None:
@@ -1060,7 +1526,7 @@ def _call_model_sse(
     corpus_snapshot_id: Optional[str] = None,
     raw_extra_params: Optional[Dict[str, Any]] = None,
     allow_escalation: bool = True,
-    soft_total_deadline_s: Optional[float] = 288.0,
+    soft_total_deadline_s: Optional[float] = 270.0,
     complexity: str = "standard",
     advisory_mode: str = "chat",
 ) -> Dict[str, Any]:
@@ -1122,6 +1588,21 @@ def _call_model_sse(
                 "error": f"Channel {init_spec.canonical_id} unavailable/tripped in parallel panel slot ({'; '.join(escalation_reasons) or sel.reason})",
             }
         if sel.kind == "HOST_HANDOVER":
+            full_chain = escalation_reasons + [sel.reason]
+            chain_txt = " -> ".join(full_chain)
+            AUDIT_LOGGER.record(
+                category="ESCALATION",
+                event_type="host_handover",
+                channel=init_spec.canonical_id,
+                summary=f"[{init_spec.canonical_id} -> {sel.canonical_model}] 触发跨宿主单向接管 ({sel.handover_status})",
+                details={
+                    "requested_model": init_spec.canonical_id,
+                    "handover_target": sel.canonical_model,
+                    "handover_status": sel.handover_status,
+                    "final_rank": sel.rank,
+                    "escalation_reasons": full_chain,
+                },
+            )
             _sync_runtime_state_atomic(base_url)
             return {
                 "ok": False,
@@ -1130,8 +1611,8 @@ def _call_model_sse(
                 "final_model": sel.canonical_model,
                 "initial_rank": init_spec.rank,
                 "final_rank": sel.rank,
-                "escalation_reasons": escalation_reasons + [sel.reason],
-                "error": sel.reason,
+                "escalation_reasons": full_chain,
+                "error": chain_txt,
             }
 
         cur_spec = SPEC_BY_CANONICAL[sel.canonical_model]
@@ -1150,9 +1631,16 @@ def _call_model_sse(
             elif g_exp == "G2":
                 advisory_eff = "high"
             elif g_exp == "G3":
-                # In multi-model parallel panels, cap slower Rank-40 `gpt-6-astra` to "high"
-                # while keeping `6.2-astra` / `6.3-astra` and all dispatch tickets at full MAX.
-                advisory_eff = "high" if (advisory_mode == "panel" and cur_spec.canonical_id == "gpt-6-astra") else None
+                # In multi-model parallel panels, cap slower Rank-40 `gpt-6-astra` to "high";
+                # also cap to Codex-standard "high" if this channel has hit an upstream 300s proxy wall.
+                advisory_eff = (
+                    "high"
+                    if (
+                        (advisory_mode == "panel" and cur_spec.canonical_id == "gpt-6-astra")
+                        or PROFILE_STORE.get(cur_spec.canonical_id).upstream_300s_wall_seen
+                    )
+                    else None
+                )
             else:
                 # Default AUTO for single-turn advisory chat/panel: "medium" streams 5,000+ chars cleanly
                 # on parallel panels / heavy essays while "high" matches Codex config on concise chats.
@@ -1489,6 +1977,8 @@ def _run_explore_loop(
     gear: Optional[str] = None,
     corpus_snapshot_id: Optional[str] = None,
     wire_dialect: str = "openai_compat",
+    preallocated_task_id: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     eff_url, eff_key, _tmode = _resolve_gateway_target(base_url)
     envelope = run_master_worker_ticket(
@@ -1515,6 +2005,8 @@ def _run_explore_loop(
         group_label="自主翻阅代理",
         on_state_change_cb=lambda: _sync_runtime_state_atomic(base_url),
         audit_logger=AUDIT_LOGGER,
+        preallocated_task_id=preallocated_task_id,
+        cancel_event=cancel_event,
     )
     if not envelope.get("ok"):
         return envelope
@@ -1884,6 +2376,26 @@ _DISPATCH_INPUT_SCHEMA: Dict[str, Any] = {
         },
         "wire_dialect": {"type": "string", "enum": ["openai_compat", "vllm_native"]},
         "auto_escalate_on_stall": {"type": "boolean"},
+        "job_id": {
+            "type": "string",
+            "description": "Attach to / poll an in-flight or completed background sub-agent `job_id` (`task_id`) returned by `RUNNING_ASYNC`—never spawn a duplicate ticket while a job is running.",
+        },
+        "cancel_job_id": {
+            "type": "string",
+            "description": "Cooperatively cancel a running background sub-agent `job_id`.",
+        },
+        "list_running_only": {
+            "type": "boolean",
+            "description": "If true, immediately list all active running background sub-agents, their `job_id`s, current ReAct step, and recently read files in 0ms.",
+        },
+        "sync_wait_s": {
+            "type": "number",
+            "description": "Seconds to wait synchronously before returning a `RUNNING_ASYNC` heartbeat with live file-reading progress (default 195s, max 240s, safely below host 300s MCP timeout).",
+        },
+        "force_new_duplicate": {
+            "type": "boolean",
+            "description": "Default false (auto-attaches to an identical already-running ticket instead of spawning duplicates).",
+        },
         "base_url": {"type": "string"},
     },
 }
@@ -2031,7 +2543,8 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "name": "ccswitch_explore_codebase",
         "description": (
             "Run a read-only autonomous codebase exploration & review loop over SSE on one of the 5 "
-            "Whitelisted CC Switch models with unidirectional fault/capability escalation."
+            "Whitelisted CC Switch models with unidirectional fault/capability escalation and 195s "
+            "`RUNNING_ASYNC` (`job_id`) heartbeat continuation."
         ),
         "inputSchema": {
             "type": "object",
@@ -2044,9 +2557,15 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "gear": {"type": "string", "enum": ["AUTO", "auto", "G0", "G1", "G2", "G3"]},
                 "corpus_snapshot_id": {"type": "string"},
                 "wire_dialect": {"type": "string", "enum": ["openai_compat", "vllm_native"]},
+                "job_id": {
+                    "type": "string",
+                    "description": "Poll/continue waiting on a running background exploration `job_id` returned by `RUNNING_ASYNC`.",
+                },
+                "cancel_job_id": {"type": "string"},
+                "sync_wait_s": {"type": "number"},
+                "force_new_duplicate": {"type": "boolean"},
                 "base_url": {"type": "string"},
             },
-            "required": ["prompt", "workspace_dir"],
         },
     },
     {
@@ -2105,7 +2624,9 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "description": (
             "Primary v1.5.0 Master-Worker Sub-Agent Dispatcher across the 5 Whitelisted External Models "
             "(Rank 10 `deepseek-v4-flash` -> Rank 30 `gpt-6.2-sol` -> Rank 40/50/55 `Astra Ultra`) and "
-            "Antigravity Host Handover Envelopes (Rank 20 `FAST_SUBAGENT` & Rank 60 `HIGH_SUBAGENT` / `MASTER_SELF`)."
+            "Antigravity Host Handover Envelopes (Rank 20 `FAST_SUBAGENT` & Rank 60 `HIGH_SUBAGENT` / `MASTER_SELF`). "
+            "Long multi-step tickets automatically emit `status='RUNNING_ASYNC'` at ~195s with `job_id` and live "
+            "file-reading progress; pass `job_id` to continue waiting without spawning duplicate sub-agents."
         ),
         "inputSchema": _DISPATCH_INPUT_SCHEMA,
     },
@@ -2153,6 +2674,53 @@ def _load_card_html() -> str:
 
 def _execute_dispatch_tool(args: Dict[str, Any], base_url: str) -> Dict[str, Any]:
     """Unified handler for `ccswitch_dispatch` and `ccswitch_dispatch_subagent` (PRD Section 6.1)."""
+    non_err_statuses = {
+        "PASS",
+        "RUNNING_ASYNC",
+        "ACTIVE_JOBS_SNAPSHOT",
+        "CANCEL_SIGNALLED",
+        "CANCELLED",
+        "DEFERRED_OFFPEAK_QUEUE",
+        "ESCALATE_TO_ANTIGRAVITY_FAST_SUBAGENT",
+        "ESCALATE_TO_ANTIGRAVITY_HIGH_SUBAGENT",
+        "ESCALATE_TO_MASTER_SELF",
+    }
+
+    if bool(args.get("list_running_only", False)):
+        running = TRACKER.list_running_tasks()
+        snap_out = {
+            "protocol_version": "1.5",
+            "ok": True,
+            "status": "ACTIVE_JOBS_SNAPSHOT",
+            "running_count": len(running),
+            "running_jobs": [_format_task_live_progress(t) for t in running],
+        }
+        return {
+            "content": [{"type": "text", "text": json.dumps(snap_out, ensure_ascii=False, indent=2)}],
+            "isError": False,
+        }
+
+    cancel_jid = str(args.get("cancel_job_id") or "").strip()
+    if cancel_jid:
+        c_res = DISPATCH_JOBS.cancel_job(cancel_jid, TRACKER)
+        return {
+            "content": [{"type": "text", "text": json.dumps(c_res, ensure_ascii=False, indent=2)}],
+            "isError": not bool(c_res.get("ok")),
+        }
+
+    poll_jid = str(args.get("job_id") or "").strip()
+    if poll_jid:
+        env_poll = DISPATCH_JOBS.wait_or_handoff(
+            job_id=poll_jid,
+            sync_wait_s=args.get("sync_wait_s"),
+            poll_tool_name="ccswitch_dispatch",
+            tracker=TRACKER,
+        )
+        return {
+            "content": [{"type": "text", "text": json.dumps(env_poll, ensure_ascii=False, indent=2)}],
+            "isError": env_poll.get("status") not in non_err_statuses,
+        }
+
     exec_guard = args.get("execution_guard") if isinstance(args.get("execution_guard"), dict) else {}
     task_payload = args.get("task_payload") if isinstance(args.get("task_payload"), dict) else {}
 
@@ -2166,7 +2734,15 @@ def _execute_dispatch_tool(args: Dict[str, Any], base_url: str) -> Dict[str, Any
 
     if not tickets_arg and not objective_arg:
         return {
-            "content": [{"type": "text", "text": "Provide either 'task_payload.objective' / 'objective' or 'tickets' array."}],
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "Provide either 'task_payload.objective' / 'objective', 'tickets' array, "
+                        "'job_id' (to poll a running background sub-agent), or 'list_running_only=true'."
+                    ),
+                }
+            ],
             "isError": True,
         }
 
@@ -2207,171 +2783,214 @@ def _execute_dispatch_tool(args: Dict[str, Any], base_url: str) -> Dict[str, Any
         )
         snap_id = built["corpus_snapshot_id"]
 
-    # Single-ticket dispatch
+    # Single-ticket dispatch (managed via `DISPATCH_JOBS` with 195s `RUNNING_ASYNC` heartbeat + auto-dedup!)
     eff_url, eff_key, _tmode = _resolve_gateway_target(base_url)
+    sync_wait_arg = args.get("sync_wait_s")
+    force_dup = bool(args.get("force_new_duplicate", False))
+
     if not tickets_arg:
-        env = run_master_worker_ticket(
-            base_url=eff_url,
+        def _single_runner(pre_tid: str, cancel_ev: threading.Event) -> Dict[str, Any]:
+            return run_master_worker_ticket(
+                base_url=eff_url,
+                workspace_dir=workspace_dir,
+                objective=str(objective_arg),
+                base_exec_explorer_fn=_exec_explorer_tool,
+                corpus_mgr=CORPUS_MGR,
+                tracker=TRACKER,
+                router=ROUTER,
+                profile_store=PROFILE_STORE,
+                api_key=eff_key,
+                explicit_model=str(requested_model),
+                default_model=init_spec.canonical_id,
+                corpus_snapshot_id=snap_id,
+                explicit_gear=str(shared_gear),
+                complexity=args.get("complexity") or "standard",
+                requires_reasoning=bool(args.get("requires_reasoning", True)),
+                wire_dialect=dialect,
+                tool_allowlist=tool_allowlist,
+                entry_hints=entry_hints,
+                acceptance_criteria=acc_criteria,
+                dirty_files=args.get("dirty_files"),
+                working_tree_overrides=wt_overrides,
+                verification_phase_prompt=args.get("verification_phase_prompt"),
+                max_react_steps=max_steps,
+                expected_steps=exp_steps,
+                heavy_context_output=heavy_ctx,
+                allow_host_rank20=allow_rank20,
+                host_high_subagent_available=high_sub_avail,
+                resume_context=resume_ctx,
+                queued_similar_tickets=1,
+                max_output_tokens=int(args["max_output_tokens"]) if args.get("max_output_tokens") else None,
+                schedule_policy=sched_policy,
+                auto_escalate_on_stall=bool(args.get("auto_escalate_on_stall", True)),
+                on_state_change_cb=lambda: _sync_runtime_state_atomic(base_url),
+                audit_logger=AUDIT_LOGGER,
+                preallocated_task_id=pre_tid,
+                cancel_event=cancel_ev,
+            )
+
+        jid, deduped = DISPATCH_JOBS.submit_or_attach(
+            kind="subagent",
             workspace_dir=workspace_dir,
-            objective=str(objective_arg),
-            base_exec_explorer_fn=_exec_explorer_tool,
-            corpus_mgr=CORPUS_MGR,
+            canonical_model=init_spec.canonical_id,
+            title_or_objective=str(objective_arg),
+            group_label=f"子代理工单 · Rank {init_spec.rank}",
             tracker=TRACKER,
-            router=ROUTER,
-            profile_store=PROFILE_STORE,
-            api_key=eff_key,
-            explicit_model=str(requested_model),
-            default_model=init_spec.canonical_id,
-            corpus_snapshot_id=snap_id,
-            explicit_gear=str(shared_gear),
-            complexity=args.get("complexity") or "standard",
-            requires_reasoning=bool(args.get("requires_reasoning", True)),
-            wire_dialect=dialect,
-            tool_allowlist=tool_allowlist,
-            entry_hints=entry_hints,
-            acceptance_criteria=acc_criteria,
-            dirty_files=args.get("dirty_files"),
-            working_tree_overrides=wt_overrides,
-            verification_phase_prompt=args.get("verification_phase_prompt"),
-            max_react_steps=max_steps,
-            expected_steps=exp_steps,
-            heavy_context_output=heavy_ctx,
-            allow_host_rank20=allow_rank20,
-            host_high_subagent_available=high_sub_avail,
-            resume_context=resume_ctx,
-            queued_similar_tickets=1,
-            max_output_tokens=int(args["max_output_tokens"]) if args.get("max_output_tokens") else None,
-            schedule_policy=sched_policy,
-            auto_escalate_on_stall=bool(args.get("auto_escalate_on_stall", True)),
-            on_state_change_cb=lambda: _sync_runtime_state_atomic(base_url),
-            audit_logger=AUDIT_LOGGER,
+            runner_fn=_single_runner,
+            force_new_duplicate=force_dup,
+            preallocate_tracker_card=True,
         )
-        non_err_statuses = {
-            "PASS",
-            "DEFERRED_OFFPEAK_QUEUE",
-            "ESCALATE_TO_ANTIGRAVITY_FAST_SUBAGENT",
-            "ESCALATE_TO_ANTIGRAVITY_HIGH_SUBAGENT",
-            "ESCALATE_TO_MASTER_SELF",
-        }
+        env = DISPATCH_JOBS.wait_or_handoff(
+            job_id=jid,
+            sync_wait_s=sync_wait_arg,
+            poll_tool_name="ccswitch_dispatch",
+            tracker=TRACKER,
+            deduplicated_attach=deduped,
+        )
         return {
             "content": [{"type": "text", "text": json.dumps(env, ensure_ascii=False, indent=2)}],
             "isError": env.get("status") not in non_err_statuses,
         }
 
-    # Multi-ticket Two-Phase `Anchor-Then-Burst` execution!
+    # Multi-ticket Two-Phase `Anchor-Then-Burst` execution (also protected by `DISPATCH_JOBS` 195s handoff)!
     ticket_list = list(tickets_arg)[:8]
-    m_count = len(ticket_list)
-    anchor_report = None
-    snap_rec = CORPUS_MGR.get_internal(snap_id) if snap_id else None
+    batch_sig = " || ".join(str(t.get("objective") or "")[:80] for t in ticket_list)
 
-    if snap_rec and init_spec.family == "deepseek" and m_count >= 2:
-        pref_toks = int(snap_rec["estimated_prefix_tokens"])
-        if pref_toks >= PREWARM_DEFAULT_MIN_TOKENS or bool(args.get("force_prewarm", False)):
-            anchor_dec = route_reasoning_gear(
-                TaskProfile(
-                    prefix_tokens=pref_toks,
-                    complexity=args.get("complexity") or "standard",
-                    requires_reasoning=bool(args.get("requires_reasoning", True)),
-                    expected_react_steps=exp_steps or 4,
-                    queued_similar_tickets=m_count,
-                    corpus_snapshot_id=snap_id or "",
-                ),
-                explicit_gear=str(shared_gear),
-                warm_registry=WARM_REGISTRY,
-            )
-            anchor_report = CORPUS_MGR.ensure_anchor_prewarmed(
-                snapshot_id=snap_id,  # type: ignore[arg-type]
-                model=init_spec.canonical_id,
-                decision=anchor_dec,
-                wire_dialect=dialect,
-                base_url=eff_url,
-                api_key=eff_key,
-                profile_store=PROFILE_STORE,
-                include_frozen_tools=True,
-            )
+    def _batch_runner(_batch_jid: str, cancel_ev: threading.Event) -> Dict[str, Any]:
+        m_count = len(ticket_list)
+        anchor_report = None
+        snap_rec = CORPUS_MGR.get_internal(snap_id) if snap_id else None
 
-    # PRD Section 4.2: Downgrade to serial (`max_workers = 1`) if `NON_STICKY_KEY_POOL` was detected!
-    is_non_sticky = bool(
-        (snap_rec and snap_rec.get("non_sticky_key_pool"))
-        or PROFILE_STORE.get(init_spec.canonical_id).non_sticky_key_pool
-    )
-    max_workers = 1 if is_non_sticky else min(8, m_count)
-    batch_label = f"并发子代理集群 ({m_count} 工单 · {'串行防抖' if is_non_sticky else f'{max_workers}路并发'})"
+        if snap_rec and init_spec.family == "deepseek" and m_count >= 2:
+            pref_toks = int(snap_rec["estimated_prefix_tokens"])
+            if pref_toks >= PREWARM_DEFAULT_MIN_TOKENS or bool(args.get("force_prewarm", False)):
+                anchor_dec = route_reasoning_gear(
+                    TaskProfile(
+                        prefix_tokens=pref_toks,
+                        complexity=args.get("complexity") or "standard",
+                        requires_reasoning=bool(args.get("requires_reasoning", True)),
+                        expected_react_steps=exp_steps or 4,
+                        queued_similar_tickets=m_count,
+                        corpus_snapshot_id=snap_id or "",
+                    ),
+                    explicit_gear=str(shared_gear),
+                    warm_registry=WARM_REGISTRY,
+                )
+                anchor_report = CORPUS_MGR.ensure_anchor_prewarmed(
+                    snapshot_id=snap_id,  # type: ignore[arg-type]
+                    model=init_spec.canonical_id,
+                    decision=anchor_dec,
+                    wire_dialect=dialect,
+                    base_url=eff_url,
+                    api_key=eff_key,
+                    profile_store=PROFILE_STORE,
+                    include_frozen_tools=True,
+                )
 
-    def _run_one(idx: int, item: Dict[str, Any]) -> Dict[str, Any]:
-        t_gear = item.get("gear") or shared_gear
-        item_ov = item.get("working_tree_overrides") if isinstance(item.get("working_tree_overrides"), dict) else wt_overrides
-        return run_master_worker_ticket(
-            base_url=eff_url,
-            workspace_dir=workspace_dir,
-            objective=str(item.get("objective") or f"Ticket #{idx + 1}"),
-            base_exec_explorer_fn=_exec_explorer_tool,
-            corpus_mgr=CORPUS_MGR,
-            tracker=TRACKER,
-            router=ROUTER,
-            profile_store=PROFILE_STORE,
-            api_key=eff_key,
-            explicit_model=str(requested_model),
-            default_model=init_spec.canonical_id,
-            corpus_snapshot_id=snap_id,
-            explicit_gear=str(t_gear),
-            complexity=item.get("complexity") or args.get("complexity") or "standard",
-            requires_reasoning=bool(item.get("requires_reasoning", args.get("requires_reasoning", True))),
-            wire_dialect=dialect,
-            tool_allowlist=item.get("tool_allowlist") or tool_allowlist,
-            entry_hints=item.get("entry_hints") or entry_hints,
-            acceptance_criteria=item.get("acceptance_criteria") or acc_criteria,
-            dirty_files=args.get("dirty_files"),
-            working_tree_overrides=item_ov,
-            max_react_steps=int(item.get("max_react_steps") or max_steps),
-            expected_steps=int(item["expected_steps"]) if item.get("expected_steps") is not None else exp_steps,
-            heavy_context_output=heavy_ctx,
-            allow_host_rank20=allow_rank20,
-            host_high_subagent_available=high_sub_avail,
-            queued_similar_tickets=m_count,
-            max_output_tokens=int(args["max_output_tokens"]) if args.get("max_output_tokens") else None,
-            schedule_policy=sched_policy,
-            auto_prewarm=False,
-            auto_escalate_on_stall=bool(args.get("auto_escalate_on_stall", True)),
-            group_label=batch_label,
-            on_state_change_cb=lambda: _sync_runtime_state_atomic(base_url),
-            audit_logger=AUDIT_LOGGER,
+        is_non_sticky = bool(
+            (snap_rec and snap_rec.get("non_sticky_key_pool"))
+            or PROFILE_STORE.get(init_spec.canonical_id).non_sticky_key_pool
         )
+        max_workers = 1 if is_non_sticky else min(8, m_count)
+        batch_label = f"并发子代理集群 ({m_count} 工单 · {'串行防抖' if is_non_sticky else f'{max_workers}路并发'})"
 
-    envelopes: List[Dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = [pool.submit(_run_one, i, tk) for i, tk in enumerate(ticket_list)]
-        for fut in futs:
-            envelopes.append(fut.result())
+        def _run_one(idx: int, item: Dict[str, Any]) -> Dict[str, Any]:
+            t_gear = item.get("gear") or shared_gear
+            item_ov = item.get("working_tree_overrides") if isinstance(item.get("working_tree_overrides"), dict) else wt_overrides
+            return run_master_worker_ticket(
+                base_url=eff_url,
+                workspace_dir=workspace_dir,
+                objective=str(item.get("objective") or f"Ticket #{idx + 1}"),
+                base_exec_explorer_fn=_exec_explorer_tool,
+                corpus_mgr=CORPUS_MGR,
+                tracker=TRACKER,
+                router=ROUTER,
+                profile_store=PROFILE_STORE,
+                api_key=eff_key,
+                explicit_model=str(requested_model),
+                default_model=init_spec.canonical_id,
+                corpus_snapshot_id=snap_id,
+                explicit_gear=str(t_gear),
+                complexity=item.get("complexity") or args.get("complexity") or "standard",
+                requires_reasoning=bool(item.get("requires_reasoning", args.get("requires_reasoning", True))),
+                wire_dialect=dialect,
+                tool_allowlist=item.get("tool_allowlist") or tool_allowlist,
+                entry_hints=item.get("entry_hints") or entry_hints,
+                acceptance_criteria=item.get("acceptance_criteria") or acc_criteria,
+                dirty_files=args.get("dirty_files"),
+                working_tree_overrides=item_ov,
+                max_react_steps=int(item.get("max_react_steps") or max_steps),
+                expected_steps=int(item["expected_steps"]) if item.get("expected_steps") is not None else exp_steps,
+                heavy_context_output=heavy_ctx,
+                allow_host_rank20=allow_rank20,
+                host_high_subagent_available=high_sub_avail,
+                queued_similar_tickets=m_count,
+                max_output_tokens=int(args["max_output_tokens"]) if args.get("max_output_tokens") else None,
+                schedule_policy=sched_policy,
+                auto_prewarm=False,
+                auto_escalate_on_stall=bool(args.get("auto_escalate_on_stall", True)),
+                group_label=batch_label,
+                on_state_change_cb=lambda: _sync_runtime_state_atomic(base_url),
+                audit_logger=AUDIT_LOGGER,
+                cancel_event=cancel_ev,
+            )
 
-    tot_hit = sum(int((e.get("telemetry") or {}).get("prompt_cache_hit_tokens") or 0) for e in envelopes)
-    tot_miss = sum(int((e.get("telemetry") or {}).get("prompt_cache_miss_tokens") or 0) for e in envelopes)
-    tot_saved = sum(float((e.get("telemetry") or {}).get("saved_usd") or 0.0) for e in envelopes)
-    denom = tot_hit + tot_miss
-    batch_out = {
-        "protocol_version": "1.5",
-        "ok": any(e.get("ok") or str(e.get("status", "")).startswith("ESCALATE_") for e in envelopes),
-        "corpus_snapshot_id": snap_id,
-        "frozen_tools_hash": FROZEN_TOOLS_HASH,
-        "anchor_prewarm": anchor_report,
-        "batch_telemetry": {
-            "ticket_count": len(envelopes),
-            "concurrency_workers": max_workers,
-            "non_sticky_serial_fallback": is_non_sticky,
-            "prompt_cache_hit_tokens": tot_hit,
-            "prompt_cache_miss_tokens": tot_miss,
-            "batch_cache_hit_ratio": round(tot_hit / denom, 4) if denom > 0 else 0.0,
-            "saved_usd": round(tot_saved, 6),
-            "relay_pool_jitter_warning": any(
-                bool((e.get("telemetry") or {}).get("relay_pool_jitter_warning")) for e in envelopes
-            ),
-        },
-        "results": envelopes,
-    }
-    _sync_runtime_state_atomic(base_url)
+        envelopes: List[Dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_run_one, i, tk) for i, tk in enumerate(ticket_list)]
+            for fut in futs:
+                envelopes.append(fut.result())
+
+        tot_hit = sum(int((e.get("telemetry") or {}).get("prompt_cache_hit_tokens") or 0) for e in envelopes)
+        tot_miss = sum(int((e.get("telemetry") or {}).get("prompt_cache_miss_tokens") or 0) for e in envelopes)
+        tot_saved = sum(float((e.get("telemetry") or {}).get("saved_usd") or 0.0) for e in envelopes)
+        denom = tot_hit + tot_miss
+        any_ok_or_ho = any(e.get("ok") or str(e.get("status", "")).startswith("ESCALATE_") for e in envelopes)
+        batch_res = {
+            "protocol_version": "1.5",
+            "ok": any_ok_or_ho,
+            "status": "PASS" if any_ok_or_ho else "FAIL",
+            "corpus_snapshot_id": snap_id,
+            "frozen_tools_hash": FROZEN_TOOLS_HASH,
+            "anchor_prewarm": anchor_report,
+            "batch_telemetry": {
+                "ticket_count": len(envelopes),
+                "concurrency_workers": max_workers,
+                "non_sticky_serial_fallback": is_non_sticky,
+                "prompt_cache_hit_tokens": tot_hit,
+                "prompt_cache_miss_tokens": tot_miss,
+                "batch_cache_hit_ratio": round(tot_hit / denom, 4) if denom > 0 else 0.0,
+                "saved_usd": round(tot_saved, 6),
+                "relay_pool_jitter_warning": any(
+                    bool((e.get("telemetry") or {}).get("relay_pool_jitter_warning")) for e in envelopes
+                ),
+            },
+            "results": envelopes,
+        }
+        _sync_runtime_state_atomic(base_url)
+        return batch_res
+
+    b_jid, b_dedup = DISPATCH_JOBS.submit_or_attach(
+        kind="batch_subagent",
+        workspace_dir=workspace_dir,
+        canonical_model=init_spec.canonical_id,
+        title_or_objective=batch_sig,
+        group_label="并发子代理集群",
+        tracker=TRACKER,
+        runner_fn=_batch_runner,
+        force_new_duplicate=force_dup,
+        preallocate_tracker_card=False,
+    )
+    batch_out = DISPATCH_JOBS.wait_or_handoff(
+        job_id=b_jid,
+        sync_wait_s=sync_wait_arg,
+        poll_tool_name="ccswitch_dispatch",
+        tracker=TRACKER,
+        deduplicated_attach=b_dedup,
+    )
     return {
         "content": [{"type": "text", "text": json.dumps(batch_out, ensure_ascii=False, indent=2)}],
-        "isError": not batch_out["ok"],
+        "isError": batch_out.get("status") not in non_err_statuses,
     }
 
 
@@ -2386,6 +3005,7 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         summary = (
             f"CC Switch 监控台 v{SERVER_VERSION} 已就绪（路由: {'在线' if snap['router_reachable'] else '未连接'} | "
             f"五大白名单受控中 | 运行中: {snap['counts']['running']} | 已省: ${snap['kv_cache_summary']['saved_usd']:.4f}）。"
+            + _format_running_workers_banner(snap.get("tasks") or [])
         )
         return {
             "content": [{"type": "text", "text": summary}],
@@ -2407,6 +3027,7 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             f"CC Switch 状态卡 v{SERVER_VERSION}：路由{'在线' if snap['router_reachable'] else '未连接'} | "
             f"计费: {'闲时5折' if bw.get('is_offpeak') else '高峰原价'} | "
             f"KV命中: {ratio_txt} | 净省: ${float(kvs.get('saved_usd') or 0.0):.4f}。"
+            + _format_running_workers_banner(snap.get("tasks") or [])
         )
         return {
             "content": [{"type": "text", "text": summary}],
@@ -2457,6 +3078,9 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                 "codex_configured_model": codex_default,
                 **probe_summary,
             }
+        active_running = [_format_task_live_progress(t) for t in TRACKER.list_running_tasks()]
+        result["active_running_workers_count"] = len(active_running)
+        result["active_running_workers"] = active_running
         return {
             "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
             "isError": False,
@@ -2492,13 +3116,17 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             raise
 
         res["task_id"] = task_id
+        act_m = str(res.get("actual_model") or res.get("final_model") or spec.canonical_id)
+        ho_st = str(res.get("status") or "") if str(res.get("status") or "").startswith("ESCALATE_") else ""
         TRACKER.finish_task(
             task_id,
             ok=bool(res.get("ok")),
-            actual_model=str(res.get("actual_model") or res.get("final_model") or spec.canonical_id),
+            actual_model=act_m,
             result_preview=str(res.get("content") or ""),
             error=str(res.get("error") or ""),
             usage=res.get("usage"),
+            fallback_from=(spec.canonical_id if act_m != spec.canonical_id else ""),
+            handover_status=ho_st,
         )
         TRACKER.update_task(
             task_id,
@@ -2582,7 +3210,7 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                     wire_dialect=dialect_arg,
                     corpus_snapshot_id=snap_id,
                     allow_escalation=False,
-                    soft_total_deadline_s=285.0,
+                    soft_total_deadline_s=270.0,
                     complexity="trivial" if sp_item.family == "gpt_sol" else "standard",
                     advisory_mode="panel",
                 )
@@ -2627,24 +3255,71 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     if name == "ccswitch_explore_codebase":
+        exp_cancel_id = str(args.get("cancel_job_id") or "").strip()
+        if exp_cancel_id:
+            c_res = DISPATCH_JOBS.cancel_job(exp_cancel_id, TRACKER)
+            return {
+                "content": [{"type": "text", "text": json.dumps(c_res, ensure_ascii=False, indent=2)}],
+                "isError": not bool(c_res.get("ok")),
+            }
+        exp_job_id = str(args.get("job_id") or "").strip()
+        if exp_job_id:
+            res_p = DISPATCH_JOBS.wait_or_handoff(
+                job_id=exp_job_id,
+                sync_wait_s=args.get("sync_wait_s"),
+                poll_tool_name="ccswitch_explore_codebase",
+                tracker=TRACKER,
+            )
+            return {
+                "content": [{"type": "text", "text": json.dumps(res_p, ensure_ascii=False, indent=2)}],
+                "isError": not res_p.get("ok", False) and not str(res_p.get("status", "")).startswith(("ESCALATE_", "RUNNING_")),
+            }
+
         prompt = args.get("prompt")
         workspace_dir = args.get("workspace_dir")
         if not prompt or not workspace_dir:
-            return {"content": [{"type": "text", "text": "Both 'prompt' and 'workspace_dir' are required."}], "isError": True}
-        res = _run_explore_loop(
-            base_url=base_url,
+            return {
+                "content": [{"type": "text", "text": "Provide 'prompt' + 'workspace_dir', or 'job_id' to poll a running exploration job."}],
+                "isError": True,
+            }
+        exp_spec = resolve_whitelist_model(str(args.get("model") or _resolve_default_whitelisted_model()))
+
+        def _exp_runner(pre_tid: str, cancel_ev: threading.Event) -> Dict[str, Any]:
+            return _run_explore_loop(
+                base_url=base_url,
+                workspace_dir=str(workspace_dir),
+                prompt=str(prompt),
+                explicit_model=exp_spec.canonical_id,
+                max_steps=int(args.get("max_steps") or 8),
+                max_tokens=int(args["max_tokens"]) if args.get("max_tokens") else None,
+                gear=args.get("gear"),
+                corpus_snapshot_id=args.get("corpus_snapshot_id"),
+                wire_dialect=str(args.get("wire_dialect") or "openai_compat"),
+                preallocated_task_id=pre_tid,
+                cancel_event=cancel_ev,
+            )
+
+        e_jid, e_dedup = DISPATCH_JOBS.submit_or_attach(
+            kind="subagent",
             workspace_dir=str(workspace_dir),
-            prompt=str(prompt),
-            explicit_model=args.get("model"),
-            max_steps=int(args.get("max_steps") or 8),
-            max_tokens=int(args["max_tokens"]) if args.get("max_tokens") else None,
-            gear=args.get("gear"),
-            corpus_snapshot_id=args.get("corpus_snapshot_id"),
-            wire_dialect=str(args.get("wire_dialect") or "openai_compat"),
+            canonical_model=exp_spec.canonical_id,
+            title_or_objective=str(prompt),
+            group_label="自主翻阅代理",
+            tracker=TRACKER,
+            runner_fn=_exp_runner,
+            force_new_duplicate=bool(args.get("force_new_duplicate", False)),
+            preallocate_tracker_card=True,
+        )
+        res = DISPATCH_JOBS.wait_or_handoff(
+            job_id=e_jid,
+            sync_wait_s=args.get("sync_wait_s"),
+            poll_tool_name="ccswitch_explore_codebase",
+            tracker=TRACKER,
+            deduplicated_attach=e_dedup,
         )
         return {
             "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
-            "isError": not res.get("ok", False) and not str(res.get("status", "")).startswith("ESCALATE_"),
+            "isError": not res.get("ok", False) and not str(res.get("status", "")).startswith(("ESCALATE_", "RUNNING_")),
         }
 
     if name == "ccswitch_codex_exec":
